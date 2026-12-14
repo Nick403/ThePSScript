@@ -1,17 +1,18 @@
-﻿#Requires -Version 5.1
+#Requires -Version 5.1
 <#
 .SYNOPSIS
   SharePoint multi-site inactivity audit: live M365 export OR offline CSV => graduated classification XLSX workbooks.
 .DESCRIPTION
-  v4.3.1 (SQLite-backed migration): -Online enumerates accessible SharePoint
+  v4.3.2 (isolated authentication + native SQLite): -Online enumerates accessible SharePoint
   document libraries recursively through Microsoft Graph (including classic
   subsites) and collects Purview audit evidence separately. Classifies actors using service-account regex patterns only.
 
   Can also run OFFLINE on pre-exported CSVs (omit -Online).
 
   KEY FEATURES:
-   - Auto-installs required PowerShell modules (SPO Management Shell, Microsoft.Graph, EXO)
-   - Two interactive browser logins (SharePoint + Exchange Online) -- no app registration needed
+   - Isolates Exchange Online, Graph, SPO and optional Purview compliance in separate processes
+   - Diagnoses module/assembly conflicts; repairs with private official module downloads if necessary
+   - Modern interactive sign-in; optional device code; no direct credential prompt
    - Graph recursive enumeration of ALL accessible document-library files AND folders
    - Search-UnifiedAuditLog with 7-day chunking + SessionId pagination
    - Regex-only actor classification (nonmatching nonempty identities treated as human)
@@ -27,6 +28,27 @@
   Do not assume the available CSV export is complete; no deletion is authorized.
   Reports are CANDIDATES, never a deletion authorization.
 
+.PARAMETER DiagnoseAuth
+  Test the isolated authentication/repair suite and read-only service probes without opening a scan database.
+.PARAMETER TestAuthIsolation
+  Test the local worker IPC protocol without connecting to Microsoft 365 or opening a scan database.
+.PARAMETER RepairAuthModules
+  Force clean private PowerShell Gallery module downloads rather than installed/cached modules.
+.PARAMETER AuthDisableWAM
+  Temporarily disable WAM for EXO/Compliance when supported; uses modern interactive authentication.
+.PARAMETER AuthDeviceCode
+  Use device-code authentication for Exchange Online and Graph in installed PowerShell 7, when supported.
+  Tenant Conditional Access must permit it. SPO and Compliance retain interactive authentication.
+.PARAMETER AuthUserPrincipalName
+  Optional sign-in account hint for Exchange Online and Compliance, not a password.
+.PARAMETER ExoModuleVersion
+  Optional exact ExchangeOnlineManagement module version for EXO and Compliance. Disables automatic older-version fallback.
+.PARAMETER GraphModuleVersion
+  Optional exact Microsoft.Graph.Authentication module version.
+.PARAMETER SpoModuleVersion
+  Optional exact Microsoft.Online.SharePoint.PowerShell module version.
+.PARAMETER AuthStartupTimeoutSeconds
+  Maximum wait per separate module download or interactive authentication attempt (default 1200 seconds).
 .PARAMETER Online
   Switch to enable online mode. Connects to M365 with your current account
   (interactive browser login), auto-discovers the tenant's SharePoint URL,
@@ -83,6 +105,17 @@
   Historical evidence is not proof of complete coverage.
 .PARAMETER SkipExcel
   Generate CSV reports only (including matched event details) to reduce peak RAM.
+.PARAMETER RecheckEmptyAuditIntervals
+  Requery previously completed zero-raw audit intervals using fresh sessions.
+  Preserve successful Graph inventory and nonempty audit checkpoints, including on a completed run.
+.PARAMETER RefreshAudit
+  Start an audit-only refresh of the current run, preserving inventory, its fixed reference date,
+  all raw audit pages and cumulative history. Archive completion markers transactionally; retain
+  split boundaries. If interrupted, repeat the same command to continue the refresh.
+  On an already completed run, this switch explicitly starts a new audit-only refresh.
+.PARAMETER AuditHighCompleteness
+  Request the Microsoft preview HighCompleteness option on newly queried audit intervals.
+  Existing nonempty checkpoints are not re-queried. Requires cmdlet support.
 .PARAMETER AuditMaxSessionAttempts
   Maximum attempts for a transiently failed Purview interval (0 = unlimited).
   A fresh SessionId is used because a failed session cursor may have advanced.
@@ -114,8 +147,20 @@
 param(
  [switch]$Online,
  [switch]$TestNativeSqlite,
+ [switch]$DiagnoseAuth,
+ [switch]$TestAuthIsolation,
+ [switch]$RepairAuthModules,
+ [switch]$AuthDisableWAM,
+ [switch]$AuthDeviceCode,
+ [string]$AuthUserPrincipalName = '',
+ [string]$ExoModuleVersion = '',
+ [string]$GraphModuleVersion = '',
+ [string]$SpoModuleVersion = '',
+ [ValidateRange(60,3600)][int]$AuthStartupTimeoutSeconds = 1200,
+ [Parameter(DontShow=$true)][string]$InternalAuthWorkerDir = '',
+
  [string]$BasePath = $PSScriptRoot,
- [ValidateRange(1,3650)][int]$AuditDays = 730,
+ [ValidateRange(1,3650)][int]$AuditDays = 90,
  [string]$CreatedRange = '',
  [string]$ReferenceEndUtc = '',
  [string]$InventoryPattern = 'eDiscovery_ItemsReport_*.csv',
@@ -155,14 +200,633 @@ param(
  [switch]$UseLocalAuditHistory,
  [switch]$SkipExcel,
  [switch]$AllowUnrestrictedCheckpoint,
+ [switch]$RecheckEmptyAuditIntervals,
+ [switch]$RefreshAudit,
+ [switch]$AuditHighCompleteness,
  [ValidateRange(0,100000)][int]$AuditMaxSessionAttempts = 0,
  [ValidateRange(1,3600)][int]$AuditMaxRetryWaitSeconds = 300
 )
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
+# ===== v4.3.2: isolated Microsoft 365 authentication and recovery =============
+# Each SDK gets its own OS process. No EXO, Graph or SPO assembly is loaded here.
+# All remote results are marshalled through an ACL-protected, per-run spool.
+# The original SQLite database, scan signature and API page checkpoints stay unchanged.
+$script:AuthWorkers = @{}
+$script:AuthRunDir = ''
+$script:AuthModuleRoot = ''
+$script:AuthLogPath = ''
+$script:AuthScriptPath = $PSCommandPath
+
+function Auth-Field([object]$Object,[string]$Name) {
+ if ($null -eq $Object) { return $null }
+ if ($Object -is [System.Collections.IDictionary]) { return $Object[$Name] }
+ $property = $Object.PSObject.Properties[$Name]
+ if ($null -ne $property) { return $property.Value }
+ return $null
+}
+function Write-AuthLog([string]$Message) {
+ # Never log credentials, access tokens, device codes, audit payloads or HTTP bodies.
+ $line = ('{0:yyyy-MM-dd HH:mm:ss.fff}Z [PID {1}] {2}' -f [datetime]::UtcNow,$PID,$Message)
+ if ($script:AuthLogPath) { try { Add-Content -LiteralPath $script:AuthLogPath -Value $line -Encoding UTF8 -ErrorAction Stop } catch { Write-Warning 'Could not append authentication diagnostic log.' } }
+ Write-Host ('  AUTH: ' + $Message)
+}
+function Get-AuthError([object]$Record) {
+ $message = [string]$Record.Exception.Message
+ $status = 0; $retryAfter = 0; $transport = $false
+ $ex = $Record.Exception
+ $types = New-Object 'System.Collections.Generic.List[string]'
+ while ($null -ne $ex) {
+  $types.Add($ex.GetType().FullName)
+  if ($ex -is [System.OperationCanceledException] -or $ex -is [System.TimeoutException] -or $ex -is [System.Net.WebException] -or $ex -is [System.IO.IOException] -or $ex.GetType().FullName -eq 'System.Net.Http.HttpRequestException') { $transport = $true }
+  $response = Auth-Field $ex 'Response'
+  foreach ($value in @((Auth-Field $ex 'StatusCode'),(Auth-Field $ex 'ResponseStatusCode'),(Auth-Field $response 'StatusCode'))) {
+   if ($null -ne $value) { try { $status = [int]$value } catch { } }
+  }
+  $headers = Auth-Field $response 'Headers'
+  $retryHeader = Auth-Field $headers 'RetryAfter'
+  $delta = Auth-Field $retryHeader 'Delta'; $date = Auth-Field $retryHeader 'Date'
+  if ($null -ne $delta) { try { $retryAfter = [math]::Max($retryAfter,[math]::Ceiling($delta.TotalSeconds)) } catch { } }
+  if ($null -ne $date) { try { $retryAfter = [math]::Max($retryAfter,[math]::Ceiling(($date-[datetimeoffset]::UtcNow).TotalSeconds)) } catch { } }
+  if ($null -ne $headers) {
+   try {
+    $text = [string]($headers['Retry-After'] | Select-Object -First 1)
+    $seconds = 0.0; $when = [datetimeoffset]::MinValue
+    if ([double]::TryParse($text,[ref]$seconds)) { $retryAfter = [math]::Max($retryAfter,[math]::Ceiling($seconds)) }
+    elseif ([datetimeoffset]::TryParse($text,[ref]$when)) { $retryAfter = [math]::Max($retryAfter,[math]::Ceiling(($when-[datetimeoffset]::UtcNow).TotalSeconds)) }
+   } catch { }
+  }
+  $ex = $ex.InnerException
+ }
+ if ($status -eq 0 -and $message -match '(?i)(?:status(?:code)?\s*[:=]?\s*|HTTP\s+)([45][0-9]{2})') { $status = [int]$Matches[1] }
+ # Do not retry policy, account or authorization failures via another auth flow.
+ $blocked = $status -in @(401,403) -or $message -match '(?i)AADSTS\d+|conditional access|access denied|unauthorized|forbidden|insufficient privileges|user cancel|canceled by (?:the )?user|cancelled by (?:the )?user|authentication was canceled|authentication was cancelled'
+ $local = (-not $blocked) -and ($message -match '(?i)method not found|could not load (?:file or )?assembly|could not load file or assembly|could not load type|assembly.*(?:version|conflict)|WithBroker|WithLogging|MSAL.*(?:broker|runtime|assembly)|WAM|web account manager|window handle|window parent|WebView2|browser.*(?:unavailable|not found|failed to launch)|DLL.*(?:not found|load)|BadImageFormat|not a valid Win32 application' -or ($types -join ';') -match 'MissingMethodException|FileLoadException|TypeLoadException|BadImageFormatException|DllNotFoundException')
+ return [pscustomobject]@{Message=$message;Status=$status;RetryAfter=[long][math]::Max(0,$retryAfter);Transport=[bool]$transport;Types=($types -join ';');LocalFixable=[bool]$local;Blocked=[bool]$blocked;ErrorId=[string]$Record.FullyQualifiedErrorId}
+}
+function Write-AuthEnvelope([object]$Value,[string]$Path) {
+ # The reader never sees a partly written CLIXML document.
+ $tmp = $Path + '.' + [guid]::NewGuid().ToString('N') + '.tmp'
+ try {
+  Export-Clixml -InputObject $Value -LiteralPath $tmp -Depth 100 -Encoding UTF8 -ErrorAction Stop
+  [IO.File]::Move($tmp,$Path)
+ } finally { if ([IO.File]::Exists($tmp)) { [IO.File]::Delete($tmp) } }
+}
+function Write-AuthAssemblyInfo([string]$Label) {
+ $assemblies = @([AppDomain]::CurrentDomain.GetAssemblies() | Where-Object { $_.GetName().Name -match '^(Microsoft\.Identity\.Client|Azure\.Identity|Microsoft\.IdentityModel)' })
+ Write-AuthLog "$Label : $($assemblies.Count) relevant loaded assemblies"
+ foreach ($assembly in $assemblies) {
+  $location = ''; try { $location = $assembly.Location } catch { }
+  Write-AuthLog ('    ' + $assembly.FullName + ' | ' + $location)
+ }
+}
+function Write-AuthEnvironment {
+ $dotNet = $null
+ if ($env:OS -eq 'Windows_NT') {
+  try { $dotNet = Get-ItemProperty -LiteralPath 'HKLM:\SOFTWARE\Microsoft\NET Framework Setup\NDP\v4\Full' -ErrorAction Stop } catch { }
+ }
+ Write-AuthLog "PowerShell $($PSVersionTable.PSVersion); edition=$($PSVersionTable.PSEdition); 64bit=$([Environment]::Is64BitProcess); OS=$([Environment]::OSVersion.VersionString); language=$($ExecutionContext.SessionState.LanguageMode)"
+ if ($null -ne $dotNet) { Write-AuthLog ".NET Framework version=$(Auth-Field $dotNet 'Version'); Release=$(Auth-Field $dotNet 'Release')" }
+ if ($env:OS -eq 'Windows_NT' -and $PSVersionTable.PSVersion.Major -eq 5 -and $null -ne $dotNet -and [int](Auth-Field $dotNet 'Release') -lt 461808) { throw 'Windows PowerShell requires .NET Framework 4.7.2 or newer for current Microsoft 365 modules. Install an approved Windows/.NET update and retry; no automatic OS changes are made.' }
+}
+function Get-AuthModuleName([string]$Service) {
+ switch ($Service) {
+  'EXO' { 'ExchangeOnlineManagement' }
+  'IPP' { 'ExchangeOnlineManagement' }
+  'GRAPH' { 'Microsoft.Graph.Authentication' }
+  'SPO' { 'Microsoft.Online.SharePoint.PowerShell' }
+  default { throw "Unknown authentication service: $Service" }
+ }
+}
+function Save-AuthPrivateModule([object]$Config) {
+ # Run ONLY in the download subprocess; the actual SDK imports in a different process.
+ $name = Get-AuthModuleName $Config.Service
+ $destination = [string]$Config.DownloadPath
+ [IO.Directory]::CreateDirectory($destination) | Out-Null
+ if ($PSVersionTable.PSVersion.Major -eq 5) { [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12 }
+ if (-not (Get-Command Save-Module -ErrorAction SilentlyContinue)) { throw 'Save-Module (PowerShellGet) is unavailable. Install an approved PowerShellGet version or copy the official Microsoft module to this server.' }
+ $repository = Get-PSRepository -Name PSGallery -ErrorAction SilentlyContinue
+ if ($null -eq $repository) {
+  Write-AuthLog 'PSGallery not registered; registering the official default repository for this user.'
+  Register-PSRepository -Default -ErrorAction Stop
+  $repository = Get-PSRepository -Name PSGallery -ErrorAction Stop
+ }
+ $source = [uri]$repository.SourceLocation
+ if ($source.Scheme -ne 'https' -or $source.Host -notin @('www.powershellgallery.com','powershellgallery.com') -or $source.AbsolutePath.TrimEnd('/') -ne '/api/v2' -or $source.UserInfo -or $source.Query) { throw 'PSGallery points to a nonstandard source. Refusing to change the configured repository; use an approved official module source.' }
+ if ($PSVersionTable.PSVersion.Major -eq 5 -and (Get-Command Get-PackageProvider -ErrorAction SilentlyContinue)) {
+  $provider = @(Get-PackageProvider -Name NuGet -ListAvailable -ErrorAction SilentlyContinue)
+  if ($provider.Count -eq 0) {
+   Write-AuthLog 'NuGet provider is missing; attempting the official current-user provider bootstrap.'
+   Install-PackageProvider -Name NuGet -MinimumVersion 2.8.5.201 -Scope CurrentUser -Force -ErrorAction Stop | Out-Null
+  }
+ }
+ $saveParams = @{Name=$name;Repository='PSGallery';Path=$destination;Force=$true;ErrorAction='Stop'}
+ if ($Config.RequiredVersion) { $saveParams.RequiredVersion = [string]$Config.RequiredVersion }
+ Write-AuthLog "Downloading official $name $(if ($Config.RequiredVersion) {$Config.RequiredVersion} else {'latest stable'}) into private cache: $destination"
+ Save-Module @saveParams | Out-Null
+ $moduleRoot = Join-Path $destination $name
+ if (-not [IO.Directory]::Exists($moduleRoot)) { throw "Save-Module finished but did not create $moduleRoot. Check Gallery access, proxy and PowerShellGet output." }
+ $manifests = @(Get-ChildItem -LiteralPath $moduleRoot -Recurse -File -Filter ($name + '.psd1') -ErrorAction Stop | Where-Object { $_.Directory.Parent.FullName -eq $moduleRoot -and $_.Directory.Name -match '^\d+(?:\.\d+){1,3}$' } | Sort-Object -Property @{Expression={[version]$_.Directory.Name};Descending=$true})
+ if ($Config.RequiredVersion) { $manifests = @($manifests | Where-Object { [version]$_.Directory.Name -eq [version]$Config.RequiredVersion }) }
+ if ($manifests.Count -eq 0) { throw "Official module download did not contain a matching $name.psd1 manifest. Nothing was imported." }
+ $path = $manifests[0].FullName
+ Write-AuthLog "Verified downloaded manifest: $path"
+ return [pscustomobject]@{Manifest=$path;Version=$manifests[0].Directory.Name;ModuleRoot=$destination}
+}
+function Import-AuthModule([object]$Config) {
+ $name = Get-AuthModuleName $Config.Service
+ $available = @(Get-Module -ListAvailable -Name $name -ErrorAction SilentlyContinue | Sort-Object Version -Descending)
+ foreach ($item in $available) { Write-AuthLog "Installed candidate: $($item.Name) $($item.Version) | $($item.Path)" }
+ $manifest = [string]$Config.Manifest
+ if ($manifest) {
+  if (-not [IO.File]::Exists($manifest) -or [IO.Path]::GetFileName($manifest) -ine ($name+'.psd1')) { throw "Invalid explicit module manifest: $manifest" }
+  if ($Config.ModuleRoot) { $env:PSModulePath = [string]$Config.ModuleRoot + [IO.Path]::PathSeparator + $env:PSModulePath }
+ } else {
+  if ($Config.RequiredVersion) { $available = @($available | Where-Object { $_.Version -eq [version]$Config.RequiredVersion }) }
+  # Respect documented EXO .NET dependencies for PowerShell Core; never import a known incompatible version.
+  if ($Config.Service -in @('EXO','IPP') -and $PSVersionTable.PSVersion.Major -ge 7) {
+   $hostVersion = $PSVersionTable.PSVersion
+   $available = @($available | Where-Object { ($_.Version -lt [version]'3.10.0' -or $hostVersion -ge [version]'7.6.0') -and ($_.Version -lt [version]'3.5.0' -or $hostVersion -ge [version]'7.4.0') -and ($_.Version -lt [version]'3.0.0' -or $hostVersion -ge [version]'7.2.0') })
+  }
+  if ($available.Count -eq 0) { throw "No compatible installed $name module found. A private official download will be attempted." }
+  $manifest = [string]$available[0].Path
+  if ([IO.Path]::GetExtension($manifest) -ine '.psd1') { $manifest = Join-Path $available[0].ModuleBase ($name+'.psd1') }
+  if (-not [IO.File]::Exists($manifest)) { throw "Installed module manifest missing: $manifest" }
+ }
+ if ($Config.Service -in @('EXO','IPP') -and $PSVersionTable.PSVersion.Major -ge 7) {
+  $manifestVersion=if ($Config.RequiredVersion) {[version]$Config.RequiredVersion} else { $folder=[IO.Path]::GetFileName([IO.Path]::GetDirectoryName($manifest)); if ($folder -match '^\d+(?:\.\d+){1,3}$') {[version]$folder} else {$null} }
+  if ($null -ne $manifestVersion) {
+   $requiredHost=if ($manifestVersion -ge [version]'3.10.0') {[version]'7.6.0'} elseif ($manifestVersion -ge [version]'3.5.0') {[version]'7.4.0'} elseif ($manifestVersion -ge [version]'3.0.0') {[version]'7.2.0'} else {[version]'7.0.3'}
+   if ($PSVersionTable.PSVersion -lt $requiredHost) { throw "ExchangeOnlineManagement $manifestVersion requires PowerShell $requiredHost or newer in Core edition." }
+  }
+ }
+ $moduleInfo = Import-Module -Name $manifest -Global -PassThru -ErrorAction Stop
+ $selected = @($moduleInfo | Where-Object { $_.Name -eq $name })
+ if ($selected.Count -eq 0) { throw "Import completed without returning the expected module $name." }
+ $selectedModule = $selected[0]
+ if ($Config.RequiredVersion -and $selectedModule.Version -ne [version]$Config.RequiredVersion) { throw "Module version mismatch: loaded $($selectedModule.Version), requested $($Config.RequiredVersion)." }
+ if ($Config.Service -in @('EXO','IPP') -and $PSVersionTable.PSVersion.Major -ge 7) {
+  $requiredHost = if ($selectedModule.Version -ge [version]'3.10.0') { [version]'7.6.0' } elseif ($selectedModule.Version -ge [version]'3.5.0') { [version]'7.4.0' } elseif ($selectedModule.Version -ge [version]'3.0.0') { [version]'7.2.0' } else { [version]'7.0.3' }
+  if ($PSVersionTable.PSVersion -lt $requiredHost) { throw "ExchangeOnlineManagement $($selectedModule.Version) requires PowerShell $requiredHost or newer in Core edition." }
+ }
+ Write-AuthLog "Imported $name $($selectedModule.Version) from $manifest"
+ $dllFolder = if ($PSVersionTable.PSVersion.Major -eq 5) { 'netFramework' } else { 'netCore' }
+ $dllRoot = Join-Path $selectedModule.ModuleBase $dllFolder
+ if (-not (Test-Path -LiteralPath $dllRoot)) { $dllRoot = $selectedModule.ModuleBase }
+ foreach ($dll in @(Get-ChildItem -LiteralPath $dllRoot -Filter 'Microsoft.Identity.Client*.dll' -File -Recurse -ErrorAction SilentlyContinue)) {
+  try { $version = [Reflection.AssemblyName]::GetAssemblyName($dll.FullName).Version; Write-AuthLog "    Packaged MSAL DLL $version | $($dll.FullName)" } catch { }
+ }
+ return [pscustomobject]@{Manifest=$manifest;Version=$selectedModule.Version.ToString();ModuleRoot=[string]$Config.ModuleRoot}
+}
+function Test-AuthParent([object]$Config) {
+ try { $process = Get-Process -Id ([int]$Config.ParentPid) -ErrorAction Stop; return ($process.StartTime.ToUniversalTime().Ticks -eq [long]$Config.ParentStartTicks) } catch { return $false }
+}
+function Get-AuthCommandInfo([string]$Name) {
+ $command = Get-Command -Name $Name -ErrorAction SilentlyContinue | Select-Object -First 1
+ if ($null -eq $command) { return [pscustomobject]@{Exists=$false;Name=$Name;Source='';Parameters=@()} }
+ return [pscustomobject]@{Exists=$true;Name=$Name;Source=[string]$command.Source;Parameters=@($command.Parameters.Keys)}
+}
+function Invoke-AuthWorker([string]$Directory) {
+ $ErrorActionPreference = 'Stop'
+ if ($PSVersionTable.PSVersion.Major -eq 5) { [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12 }
+ $configPath = Join-Path $Directory 'config.xml'
+ if (-not [IO.File]::Exists($configPath)) { throw 'Internal worker configuration not found.' }
+ $config = Import-Clixml -LiteralPath $configPath -ErrorAction Stop
+ if (-not (Test-AuthParent $config)) { throw 'Internal worker parent is no longer running.' }
+ $script:AuthLogPath = [string]$config.LogPath
+ $readyPath = Join-Path $Directory 'ready.xml'
+ $requestPath = Join-Path $Directory 'request.xml'
+ $stage = 'ENVIRONMENT'; $selectedModule = $null; $connected = $false; $ready = $false
+ try {
+  try { $Host.UI.RawUI.WindowTitle = 'SharePoint Audit - ' + $config.Service + ' - ' + $config.Action } catch { }
+  Write-AuthEnvironment
+  if ($config.Action -eq 'DOWNLOAD') {
+   $stage = 'DOWNLOAD'
+   $download = Save-AuthPrivateModule $config
+   Write-AuthEnvelope ([pscustomobject]@{Success=$true;Module=$download;Pid=$PID}) $readyPath
+   return
+  }
+  if ($config.Action -ne 'MOCK') {
+   Write-AuthAssemblyInfo 'Before SDK import'
+   $stage = 'IMPORT'
+   $selectedModule = Import-AuthModule $config
+   Write-AuthAssemblyInfo 'After SDK import'
+   if ($config.Service -in @('EXO','IPP') -and -not (Get-Command Get-ConnectionInformation -ErrorAction SilentlyContinue)) { throw 'The installed ExchangeOnlineManagement module lacks Get-ConnectionInformation; a current version is required for tenant verification.' }
+   if ($config.Service -eq 'GRAPH') {
+    foreach ($requiredCommand in @('Connect-MgGraph','Get-MgContext','Set-MgRequestContext','Invoke-MgGraphRequest')) { if (-not (Get-Command $requiredCommand -ErrorAction SilentlyContinue)) { throw "Installed Graph Authentication module lacks $requiredCommand." } }
+    $contextInfo=Get-AuthCommandInfo 'Set-MgRequestContext'
+    foreach ($requiredParameter in @('ClientTimeout','MaxRetry','RetryDelay','RetriesTimeLimit')) { if ($contextInfo.Parameters -notcontains $requiredParameter) { throw "Installed Graph module lacks Set-MgRequestContext -$requiredParameter." } }
+   }
+   $stage = 'AUTHENTICATE'
+   $p = @{ErrorAction='Stop'}
+   switch ($config.Service) {
+    {$_ -in @('EXO','IPP')} {
+     $name = if ($config.Service -eq 'EXO') {'Connect-ExchangeOnline'} else {'Connect-IPPSSession'}
+     $info = Get-AuthCommandInfo $name
+     if (-not $info.Exists) { throw "Missing connection command $name." }
+     if ($info.Parameters -contains 'ShowBanner') { $p.ShowBanner=$false }
+     if ($config.UserPrincipalName -and $info.Parameters -contains 'UserPrincipalName') { $p.UserPrincipalName=[string]$config.UserPrincipalName }
+     if ($config.Flow -eq 'NOWAM') {
+      if ($info.Parameters -notcontains 'DisableWAM') { $stage='UNSUPPORTED_FLOW'; throw "$name does not support -DisableWAM." }
+      $p.DisableWAM=$true
+     } elseif ($config.Flow -eq 'DEVICE') {
+      if ($PSVersionTable.PSVersion.Major -lt 7 -or $info.Parameters -notcontains 'Device') { $stage='UNSUPPORTED_FLOW'; throw "$name does not support device authentication in this PowerShell host." }
+      $p.Device=$true
+     }
+     Write-AuthLog "$($config.Service) authenticating with $($config.Flow); use the Microsoft sign-in window or device browser when requested."
+     & $name @p | Out-Null
+     $connected=$true
+     if ($config.Service -eq 'EXO' -and -not (Get-Command Search-UnifiedAuditLog -ErrorAction SilentlyContinue)) { $stage='PERMISSIONS'; throw 'Exchange connected, but Search-UnifiedAuditLog is not exposed. Check the assigned Purview Audit roles.' }
+     if ($config.Service -eq 'IPP' -and -not (Get-Command Get-UnifiedAuditLogRetentionPolicy -ErrorAction SilentlyContinue)) { $stage='PERMISSIONS'; throw 'Compliance connected, but Get-UnifiedAuditLogRetentionPolicy is not exposed. Check the assigned roles.' }
+    }
+    'GRAPH' {
+     $info = Get-AuthCommandInfo 'Connect-MgGraph'
+     $p.Scopes=@($config.Scopes)
+     if ($info.Parameters -contains 'NoWelcome') { $p.NoWelcome=$true }
+     if ($info.Parameters -contains 'ContextScope') { $p.ContextScope='Process' }
+     if ($config.TenantId) { $p.TenantId=[string]$config.TenantId }
+     if ($config.UserPrincipalName -and $info.Parameters -contains 'LoginHint') { $p.LoginHint=[string]$config.UserPrincipalName }
+     if ($config.Flow -eq 'DEVICE') {
+      if ($info.Parameters -notcontains 'UseDeviceCode' -and $info.Parameters -notcontains 'UseDeviceAuthentication') { $stage='UNSUPPORTED_FLOW'; throw 'The installed Graph module does not expose device authentication.' }
+      if ($info.Parameters -contains 'UseDeviceCode') {$p.UseDeviceCode=$true} else {$p.UseDeviceAuthentication=$true}
+     }
+     Write-AuthLog "GRAPH authenticating with $($config.Flow); select the same tenant/account as Exchange."
+     Connect-MgGraph @p | Out-Null
+     $connected=$true
+    }
+    'SPO' {
+     $info = Get-AuthCommandInfo 'Connect-SPOService'
+     $p.Url=[string]$config.AdminUrl
+     if ($info.Parameters -contains 'UseSystemBrowser') { $p.UseSystemBrowser=$true }
+     Write-AuthLog "SPO interactive authentication: $($config.AdminUrl)"
+     Connect-SPOService @p | Out-Null
+     $connected=$true
+    }
+    default { throw "Unsupported service: $($config.Service)" }
+   }
+   Write-AuthAssemblyInfo 'After authentication'
+  } else { $selectedModule=[pscustomobject]@{Manifest='';Version='mock';ModuleRoot=''} }
+  $stage='READY'
+  Write-AuthEnvelope ([pscustomobject]@{Success=$true;Module=$selectedModule;Pid=$PID}) $readyPath
+  $ready=$true
+  Write-AuthLog "$($config.Service) worker ready; isolated process $PID. Keep this window open until the audit completes."
+  # Only allow the read-only cmdlets the audit actually uses. No arbitrary script execution.
+  $allowed = switch ($config.Service) {
+   'EXO' { @('Get-OrganizationConfig','Get-AcceptedDomain','Get-ConnectionInformation','Search-UnifiedAuditLog') }
+   'IPP' { @('Get-ConnectionInformation','Get-UnifiedAuditLogRetentionPolicy') }
+   'GRAPH' { @('Connect-MgGraph','Get-MgContext','Set-MgRequestContext','Invoke-MgGraphRequest') }
+   'SPO' { @('Get-SPOSite') }
+   'MOCK' { @('MockRows','MockError','MockFile','MockInfo','MockGraphPage') }
+  }
+  while (Test-AuthParent $config) {
+   if (-not [IO.File]::Exists($requestPath)) { Start-Sleep -Milliseconds 150; continue }
+   $request=Import-Clixml -LiteralPath $requestPath -ErrorAction Stop
+   [IO.File]::Delete($requestPath)
+   $id=[string]$request.Id
+   if ($id -notmatch '^[a-f0-9]{32}$') { throw 'Invalid worker request ID.' }
+   $responsePath=Join-Path $Directory ("response_$id.xml")
+   $stop=$request.Command -eq 'Shutdown'
+   try {
+    $arguments=@{}
+    if ($null -ne $request.Arguments) { foreach ($key in $request.Arguments.Keys) { $arguments[[string]$key]=$request.Arguments[$key] } }
+    $arguments.ErrorAction='Stop'
+    $items=@(if ($stop) { } elseif ($request.Command -eq 'CommandInfo') {
+     Get-AuthCommandInfo ([string]$arguments.Name)
+    } elseif ($allowed -notcontains $request.Command) { throw "Worker command not allowed: $($request.Command)" }
+    elseif ($config.Action -eq 'MOCK') {
+     switch ($request.Command) {
+      'MockRows' { for ($i=0;$i -lt [int]$arguments['Count'];$i++) { [pscustomobject]@{Index=$i;When=[datetime]::SpecifyKind([datetime]'2026-01-02T03:04:05',[DateTimeKind]::Utc);Nested=[pscustomobject]@{Values=@(1,2,3)}} } }
+      'MockGraphPage' { [pscustomobject]@{value=@();'@odata.deltaLink'='https://graph.microsoft.com/v1.0/drives/mock/root/delta?token=mock'} }
+      'MockError' { throw [TimeoutException]::new('Mock HTTP 429 timeout') }
+      'MockFile' { [IO.File]::WriteAllText([string]$arguments.Path,'mock file payload') }
+      'MockInfo' { [pscustomobject]@{Pid=$PID;ParentPid=$config.ParentPid;Service=$config.Service} }
+     }
+    } else {
+     if ($request.Command -eq 'Invoke-MgGraphRequest') {
+      if ([string]$arguments.Method -ine 'GET') { throw 'Only GET is permitted by the inventory worker.' }
+      $u=[uri]$arguments.Uri
+      if ($u.Scheme -ne 'https' -or $u.Host -ne 'graph.microsoft.com' -or $u.UserInfo) { throw 'Graph request must target the official HTTPS Graph endpoint.' }
+     }
+     if ($request.Command -eq 'Connect-MgGraph') {
+      $arguments.ContextScope='Process'
+      if ($config.Flow -eq 'DEVICE') {
+       $info=Get-AuthCommandInfo 'Connect-MgGraph'
+       if ($info.Parameters -contains 'UseDeviceCode') {$arguments.UseDeviceCode=$true} else {$arguments.UseDeviceAuthentication=$true}
+      }
+      Connect-MgGraph @arguments | Out-Null
+     } elseif ($request.Command -eq 'Set-MgRequestContext') { Set-MgRequestContext @arguments | Out-Null }
+     elseif ($request.Command -eq 'Get-OrganizationConfig') { Get-OrganizationConfig @arguments | Select-Object Name }
+     elseif ($request.Command -eq 'Get-AcceptedDomain') { Get-AcceptedDomain @arguments | ForEach-Object { [pscustomobject]@{DomainName=[string]$_.DomainName} } }
+     elseif ($request.Command -eq 'Get-ConnectionInformation') { Get-ConnectionInformation @arguments | Select-Object State,TenantID,UserPrincipalName,ConnectionId,IsEopSession }
+     elseif ($request.Command -eq 'Get-MgContext') { Get-MgContext @arguments | Select-Object TenantId,Account,Scopes,AuthType }
+     elseif ($request.Command -eq 'Get-SPOSite') { Get-SPOSite @arguments | Select-Object Url,Title,Owner,Template,StorageUsageCurrent,StorageQuota,LastContentModifiedDate,Status,SharingCapability }
+     elseif ($request.Command -eq 'Get-UnifiedAuditLogRetentionPolicy') { Get-UnifiedAuditLogRetentionPolicy @arguments | Select-Object Name,RetentionDuration,Priority }
+     elseif ($request.Command -eq 'Invoke-MgGraphRequest' -and $arguments.ContainsKey('OutputFilePath')) { Invoke-MgGraphRequest @arguments | Out-Null }
+     else { & ([string]$request.Command) @arguments }
+    })
+    Write-AuthEnvelope ([pscustomobject]@{Id=$id;Success=$true;Items=$items}) $responsePath
+   } catch {
+    $errorInfo=Get-AuthError $_
+    # The message is returned to the calling retry handler; keep the auth log free of audit bodies.
+    Write-AuthLog "RPC $($request.Command) failed: HTTP=$($errorInfo.Status); retryAfter=$($errorInfo.RetryAfter); type=$($errorInfo.Types); id=$($errorInfo.ErrorId)"
+    Write-AuthEnvelope ([pscustomobject]@{Id=$id;Success=$false;Error=$errorInfo;Items=@()}) $responsePath
+   }
+   if ($stop) { break }
+  }
+ } catch {
+  $errorInfo=Get-AuthError $_
+  Write-AuthLog "$($config.Service) $stage failed: $($errorInfo.Message)"
+  try { Write-AuthAssemblyInfo 'At failure' } catch { }
+  if (-not $ready -and -not [IO.File]::Exists($readyPath)) {
+   Write-AuthEnvelope ([pscustomobject]@{Success=$false;Stage=$stage;Error=$errorInfo;Module=$selectedModule;Pid=$PID}) $readyPath
+  }
+ } finally {
+  if ($connected) {
+   try {
+    switch ($config.Service) {
+     {$_ -in @('EXO','IPP')} { Disconnect-ExchangeOnline -Confirm:$false -ErrorAction SilentlyContinue | Out-Null }
+     'GRAPH' { Disconnect-MgGraph -ErrorAction SilentlyContinue | Out-Null }
+     'SPO' { Disconnect-SPOService -ErrorAction SilentlyContinue | Out-Null }
+    }
+   } catch { }
+  }
+ }
+}
+if ($InternalAuthWorkerDir) { Invoke-AuthWorker $InternalAuthWorkerDir; return }
+
+function Initialize-AuthSuite([string]$Path) {
+ if ($script:AuthRunDir) { return }
+ if ($env:OS -ne 'Windows_NT') { throw 'This authentication suite requires Windows and an interactive desktop session.' }
+ if (-not [IO.File]::Exists($script:AuthScriptPath)) { throw 'Save the audit as a .ps1 file and run that file; isolated workers cannot run pasted script text.' }
+ $authRoot=Join-Path ([IO.Path]::GetFullPath($Path)) 'AuthDiagnostics'
+ [IO.Directory]::CreateDirectory($authRoot) | Out-Null
+ Protect-CheckpointDirectory $authRoot
+ $script:AuthModuleRoot=Join-Path $authRoot 'PrivateModules'
+ [IO.Directory]::CreateDirectory($script:AuthModuleRoot) | Out-Null
+ $script:AuthRunDir=Join-Path $authRoot ('run_'+[datetime]::UtcNow.ToString('yyyyMMddTHHmmssZ')+'_'+[guid]::NewGuid().ToString('N').Substring(0,8))
+ [IO.Directory]::CreateDirectory($script:AuthRunDir) | Out-Null
+ Protect-CheckpointDirectory $script:AuthRunDir
+ $script:AuthLogPath=Join-Path $script:AuthRunDir 'Authentication_Diagnostics.log'
+ Write-Host "Authentication diagnostic log: $script:AuthLogPath" -ForegroundColor Cyan
+ Write-AuthEnvironment
+ Write-AuthAssemblyInfo 'Main process (no new M365 SDK imports)'
+}
+function Get-AuthHost([string]$Service) {
+ $windowsPs=Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+ if ($Service -eq 'MOCK') { $exe=if ($PSVersionTable.PSEdition -eq 'Core') {Join-Path $PSHOME 'pwsh.exe'} else {$windowsPs}; return $exe }
+ if ($AuthDeviceCode -and $Service -in @('EXO','GRAPH')) {
+  $core=Get-Command pwsh.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+  if ($null -ne $core) { return [string]$core.Source }
+  $corePath=Join-Path $env:ProgramFiles 'PowerShell\7\pwsh.exe'
+  if ([IO.File]::Exists($corePath)) { return $corePath }
+  throw 'Device-code Exchange authentication requires PowerShell 7. Install a supported PowerShell 7 version, or remove -AuthDeviceCode for interactive authentication on Windows PowerShell 5.1.'
+ }
+ # Windows PowerShell 5.1 avoids PowerShell 7 runtime compatibility drift and is supported for SPO.
+ if ([IO.File]::Exists($windowsPs)) { return $windowsPs }
+ throw "Windows PowerShell 5.1 executable not found: $windowsPs"
+}
+function Wait-AuthFile([object]$Worker,[string]$Path,[int]$TimeoutSeconds,[string]$Label) {
+ $timer=[Diagnostics.Stopwatch]::StartNew(); $lastNotice=0
+ while (-not [IO.File]::Exists($Path)) {
+  if ($Worker.Process.HasExited) { if ([IO.File]::Exists($Path)) { break }; throw "$Label : isolated $($Worker.Service) process exited (code $($Worker.Process.ExitCode)). See $script:AuthLogPath" }
+  if ($TimeoutSeconds -gt 0 -and $timer.Elapsed.TotalSeconds -ge $TimeoutSeconds) { throw "$Label : timed out waiting for isolated $($Worker.Service) after $TimeoutSeconds seconds. See its authentication window and $script:AuthLogPath" }
+  if ($timer.Elapsed.TotalSeconds -ge ($lastNotice+30)) {
+   $lastNotice=[int]$timer.Elapsed.TotalSeconds
+   Write-Host "  Waiting for $Label ($lastNotice s); worker PID $($Worker.Process.Id). Check its separate window if sign-in is pending."
+  }
+  Start-Sleep -Milliseconds 200
+ }
+ return (Import-Clixml -LiteralPath $Path -ErrorAction Stop)
+}
+function Remove-AuthWorker([object]$Worker) {
+ if ($null -eq $Worker) { return }
+ try {
+  if (-not $Worker.Process.HasExited) { $Worker.Process.Kill(); $null=$Worker.Process.WaitForExit(5000) }
+ } catch { Write-Warning "Could not stop worker PID $($Worker.Process.Id): $($_.Exception.Message)" }
+ try { $Worker.Process.Dispose() } catch { }
+ # Only generated, unique worker spool directories are removed; the DB, logs and module cache are untouched.
+ try { if ($Worker.Directory -and (Test-Path -LiteralPath $Worker.Directory)) { Remove-Item -LiteralPath $Worker.Directory -Recurse -Force -ErrorAction Stop } } catch { Write-Warning "Could not remove temporary worker spool $($Worker.Directory). Restrict access; it may contain raw API data." }
+}
+function Start-AuthChild([hashtable]$Settings) {
+ $directory=Join-Path $script:AuthRunDir (('worker_'+$Settings.Service+'_')+[guid]::NewGuid().ToString('N'))
+ [IO.Directory]::CreateDirectory($directory) | Out-Null
+ # The per-run directory was restricted before creating this child directory.
+ $parent=Get-Process -Id $PID
+ $config=[ordered]@{Action='CONNECT';Service='';Manifest='';ModuleRoot='';RequiredVersion='';DownloadPath='';Flow='INTERACTIVE';Scopes=@();AdminUrl='';TenantId='';UserPrincipalName='';ParentPid=$PID;ParentStartTicks=$parent.StartTime.ToUniversalTime().Ticks;LogPath=$script:AuthLogPath}
+ foreach ($key in $Settings.Keys) { if ($key -ne 'HostExe') { $config[$key]=$Settings[$key] } }
+ Write-AuthEnvelope ([pscustomobject]$config) (Join-Path $directory 'config.xml')
+ $hostExe=if ($Settings.ContainsKey('HostExe')) {[string]$Settings.HostExe} else {Get-AuthHost ([string]$Settings.Service)}
+ $worker=$null
+ try {
+  # Start-Process deliberately opens a separate console for interactive Microsoft login/device code.
+  $startArgs=@('-NoLogo','-NoProfile','-File',('"'+$script:AuthScriptPath+'"'),'-InternalAuthWorkerDir',('"'+$directory+'"'))
+  $process=Start-Process -FilePath $hostExe -ArgumentList $startArgs -WorkingDirectory $directory -PassThru -ErrorAction Stop
+  $worker=[pscustomobject]@{Process=$process;Directory=$directory;Service=$Settings.Service;HostExe=$hostExe;Flow=$config.Flow;Module=$null;Ready=$null}
+  Write-AuthLog "Started $($Settings.Service) $($config.Action) process $($process.Id): $hostExe; flow=$($config.Flow)"
+  $reply=Wait-AuthFile $worker (Join-Path $directory 'ready.xml') $AuthStartupTimeoutSeconds "$($Settings.Service) $($config.Action)"
+  $worker.Ready=$reply
+  if ($reply.Success) { $worker.Module=$reply.Module; return $worker }
+  Remove-AuthWorker $worker
+  return [pscustomobject]@{Process=$null;Directory='';Service=$Settings.Service;HostExe=$hostExe;Flow=$config.Flow;Module=$reply.Module;Ready=$reply}
+ } catch {
+  if ($null -ne $worker) { Remove-AuthWorker $worker } else { try { Remove-Item -LiteralPath $directory -Recurse -Force } catch { } }
+  throw
+ }
+}
+function Get-AuthVersionPin([string]$Service) {
+ switch ($Service) { {$_ -in @('EXO','IPP')} { $ExoModuleVersion }; 'GRAPH' {$GraphModuleVersion}; 'SPO' {$SpoModuleVersion}; default {''} }
+}
+function Start-AuthService([string]$Service,[hashtable]$ConnectSettings) {
+ if ($script:AuthWorkers.ContainsKey($Service)) { return $script:AuthWorkers[$Service] }
+ $hostExe=Get-AuthHost $Service
+ $pin=Get-AuthVersionPin $Service
+ if ($pin -and $pin -notmatch '^\d+(?:\.\d+){1,3}$') { throw "Invalid module version for $Service : $pin. Use an exact stable numeric version." }
+ $flow=if ($AuthDeviceCode -and $Service -in @('EXO','GRAPH')) {'DEVICE'} elseif ($AuthDisableWAM -and $Service -in @('EXO','IPP')) {'NOWAM'} else {'INTERACTIVE'}
+ $hintPath=Join-Path $script:AuthModuleRoot ("preferred_$Service.xml")
+ $plans=New-Object 'System.Collections.Generic.List[object]'
+ if (-not $RepairAuthModules) {
+  if ([IO.File]::Exists($hintPath)) {
+   try {
+    $hint=Import-Clixml -LiteralPath $hintPath -ErrorAction Stop
+    $manifest=[IO.Path]::GetFullPath([string]$hint.Manifest)
+    $root=[IO.Path]::GetFullPath($script:AuthModuleRoot).TrimEnd('\')+'\'
+    if ($manifest.StartsWith($root,[StringComparison]::OrdinalIgnoreCase) -and [IO.File]::Exists($manifest) -and (-not $pin -or $hint.Version -eq $pin)) { $plans.Add(@{Source='CACHE';Manifest=$manifest;ModuleRoot=[string]$hint.ModuleRoot;Version=[string]$hint.Version;Flow=if ($flow -eq 'INTERACTIVE' -and $hint.Flow -eq 'NOWAM' -and $Service -in @('EXO','IPP')) {'NOWAM'} else {$flow}}) }
+   } catch { Write-AuthLog "Ignoring unusable private module hint for $Service." }
+  }
+  $plans.Add(@{Source='INSTALLED';Manifest='';ModuleRoot='';Version=$pin;Flow=$flow})
+ }
+ $plans.Add(@{Source='DOWNLOAD';Manifest='';ModuleRoot='';Version=$pin;Flow=$flow})
+ # A bounded, official older EXO release is a last-resort local-binary workaround.
+ # No automatic fallback for tenant security policy or user cancellation.
+ if ($Service -in @('EXO','IPP') -and -not $pin) { $plans.Add(@{Source='FALLBACK';Manifest='';ModuleRoot='';Version='3.9.2';Flow=if ($flow -eq 'DEVICE') {'DEVICE'} else {'NOWAM'}}) }
+ $lastError='No attempt made'; $lastVersion=''; $allowFallback=$true
+ foreach ($plan in $plans) {
+  if ($plan.Source -eq 'FALLBACK' -and (-not $allowFallback -or $lastVersion -eq $plan.Version)) { continue }
+  $manifest=[string]$plan.Manifest; $moduleRoot=[string]$plan.ModuleRoot; $version=[string]$plan.Version
+  if ($plan.Source -in @('DOWNLOAD','FALLBACK')) {
+   $downloadPath=Join-Path $script:AuthModuleRoot ($Service+'_'+[guid]::NewGuid().ToString('N'))
+   Write-AuthLog "$Service local repair: obtaining $($plan.Source) official module in a private directory; no installed module will be removed."
+   $download=Start-AuthChild @{Service=$Service;Action='DOWNLOAD';RequiredVersion=$version;DownloadPath=$downloadPath;HostExe=$hostExe}
+   if (-not $download.Ready.Success) { $lastError=[string]$download.Ready.Error.Message; $allowFallback=$false; Write-Warning "Private module download failed: $lastError"; break }
+   $manifest=[string]$download.Module.Manifest; $moduleRoot=[string]$download.Module.ModuleRoot; $version=[string]$download.Module.Version
+   # Wait for the downloader to exit before discarding its temporary spool.
+   try { $null=$download.Process.WaitForExit(5000) } catch { }
+   Remove-AuthWorker $download
+   if (-not [IO.File]::Exists($manifest)) { throw "Downloaded module manifest disappeared: $manifest" }
+  }
+  $settings=@{Service=$Service;Action='CONNECT';Manifest=$manifest;ModuleRoot=$moduleRoot;RequiredVersion=$version;HostExe=$hostExe;Flow=[string]$plan.Flow}
+  foreach ($key in $ConnectSettings.Keys) { $settings[$key]=$ConnectSettings[$key] }
+  $candidate=Start-AuthChild $settings
+  if (-not $candidate.Ready.Success) {
+   $failure=$candidate.Ready; $lastError=[string]$failure.Error.Message
+   if ($null -ne $failure.Module) { $lastVersion=[string]$failure.Module.Version }
+   Write-Warning "$Service $($plan.Source) $($settings.Flow) failed [$($failure.Stage)]: $lastError"
+   if ($failure.Error.Blocked -or $failure.Stage -in @('PERMISSIONS','ENVIRONMENT') -or ($failure.Stage -eq 'UNSUPPORTED_FLOW' -and $settings.Flow -eq 'DEVICE')) { throw "$Service cannot continue: $lastError. See $script:AuthLogPath" }
+   if ($Service -in @('EXO','IPP') -and $settings.Flow -eq 'INTERACTIVE' -and $failure.Stage -eq 'AUTHENTICATE' -and $failure.Error.LocalFixable -and $null -ne $failure.Module) {
+    Write-AuthLog "$Service retrying interactive sign-in with -DisableWAM in a NEW process (temporary Microsoft workaround)."
+    $settings.Manifest=[string]$failure.Module.Manifest; $settings.RequiredVersion=[string]$failure.Module.Version; $settings.ModuleRoot=[string]$failure.Module.ModuleRoot; $settings.Flow='NOWAM'
+    $candidate=Start-AuthChild $settings
+    if (-not $candidate.Ready.Success) {
+     $failure=$candidate.Ready; $lastError=[string]$failure.Error.Message
+     if ($null -ne $failure.Module) { $lastVersion=[string]$failure.Module.Version }
+     Write-Warning "$Service -DisableWAM failed [$($failure.Stage)]: $lastError"
+     if ($failure.Error.Blocked -or $failure.Stage -in @('PERMISSIONS','ENVIRONMENT')) { throw "$Service cannot continue: $lastError. See $script:AuthLogPath" }
+    }
+   }
+   if (-not $candidate.Ready.Success) {
+    $failure=$candidate.Ready
+    if ($failure.Stage -notin @('IMPORT','UNSUPPORTED_FLOW') -and -not $failure.Error.LocalFixable) { throw "$Service authentication failed: $lastError. Not a recognized local SDK/broker failure; no automatic downgrade attempted. See $script:AuthLogPath" }
+    $allowFallback=$true
+    continue
+   }
+  }
+  $script:AuthWorkers[$Service]=$candidate
+  if ($plan.Source -in @('DOWNLOAD','FALLBACK','CACHE')) {
+   try {
+    $hint=[pscustomobject]@{Manifest=$candidate.Module.Manifest;Version=$candidate.Module.Version;ModuleRoot=$candidate.Module.ModuleRoot;Flow=$candidate.Flow}
+    $tmpHint=$hintPath+'.'+[guid]::NewGuid().ToString('N')+'.tmp'
+    Export-Clixml -InputObject $hint -LiteralPath $tmpHint -Depth 5 -Encoding UTF8
+    Move-Item -LiteralPath $tmpHint -Destination $hintPath -Force -ErrorAction Stop
+   } catch { Write-Warning "Authentication succeeded, but preferred-module hint could not be saved: $($_.Exception.Message)" }
+  }
+  Write-AuthLog "$Service CONNECTED: module $($candidate.Module.Version), isolated PID $($candidate.Process.Id), flow $($candidate.Flow)."
+  return $candidate
+ }
+ throw "$Service failed after bounded local repair attempts: $lastError. See $script:AuthLogPath. Check proxy/Gallery access, .NET, browser availability and Microsoft 365 policies. Existing scan data has not been reset."
+}
+function Invoke-AuthRpc([string]$Service,[string]$Command,[hashtable]$Arguments=@{},[int]$TimeoutSeconds=0) {
+ if (-not $script:AuthWorkers.ContainsKey($Service)) { throw "No authenticated $Service worker exists." }
+ $worker=$script:AuthWorkers[$Service]
+ if ($worker.Process.HasExited) { throw "$Service isolated worker has exited. Resume the same command; committed scan data remains intact. See $script:AuthLogPath" }
+ $id=[guid]::NewGuid().ToString('N')
+ $requestPath=Join-Path $worker.Directory 'request.xml'
+ $responsePath=Join-Path $worker.Directory ("response_$id.xml")
+ Write-AuthEnvelope ([pscustomobject]@{Id=$id;Command=$Command;Arguments=$Arguments}) $requestPath
+ try { $reply=Wait-AuthFile $worker $responsePath $TimeoutSeconds "$Service $Command" }
+ catch { Remove-AuthWorker $worker; $script:AuthWorkers.Remove($Service); throw }
+ finally { if ([IO.File]::Exists($responsePath)) { [IO.File]::Delete($responsePath) } }
+ if ($reply.Id -ne $id) { throw 'Worker response ID mismatch; refusing to consume stale data.' }
+ if (-not $reply.Success) {
+  $detail=$reply.Error
+  $ex=[Exception]::new([string]$detail.Message)
+  $ex.Data['RemoteStatus']=[int]$detail.Status
+  $ex.Data['RemoteRetryAfter']=[long]$detail.RetryAfter
+  $ex.Data['RemoteTransport']=[bool]$detail.Transport
+  $ex.Data['RemoteErrorId']=[string]$detail.ErrorId
+  throw $ex
+ }
+ foreach ($item in $reply.Items) { if ($null -ne $item) { ,$item } }
+}
+function Stop-AuthWorkers {
+ foreach ($service in @($script:AuthWorkers.Keys)) {
+  $worker=$script:AuthWorkers[$service]
+  try { if (-not $worker.Process.HasExited) { Invoke-AuthRpc $service 'Shutdown' @{} 15 | Out-Null; $null=$worker.Process.WaitForExit(15000) } } catch { }
+  if ($script:AuthWorkers.ContainsKey($service)) { Remove-AuthWorker $worker; $script:AuthWorkers.Remove($service) }
+ }
+}
+function Get-RemoteErrorFields([object]$Exception) {
+ $status=0; $retryAfter=0; $transport=$false
+ $ex=$Exception
+ while ($null -ne $ex) {
+  if ($null -ne $ex.Data) {
+   if ($ex.Data.Contains('RemoteStatus')) { $status=[int]$ex.Data['RemoteStatus'] }
+   if ($ex.Data.Contains('RemoteRetryAfter')) { $retryAfter=[long]$ex.Data['RemoteRetryAfter'] }
+   if ($ex.Data.Contains('RemoteTransport')) { $transport=[bool]$ex.Data['RemoteTransport'] }
+  }
+  $ex=$ex.InnerException
+ }
+ return [pscustomobject]@{Status=$status;RetryAfter=$retryAfter;Transport=$transport}
+}
+function Assert-AuthTenant([object[]]$Connections,[string]$TenantId,[string]$Service) {
+ $connected=@($Connections | Where-Object { ([string](Auth-Field $_ 'State')) -eq 'Connected' -and ([string](Auth-Field $_ 'TenantID')) })
+ if ($connected.Count -eq 0) { throw "Cannot verify $Service tenant identity for checkpoint safety." }
+ foreach ($connection in $connected) { if ([string](Auth-Field $connection 'TenantID') -ne $TenantId) { throw "$Service and Graph tenant identities differ; refusing to mix audit and inventory data." } }
+}
+function Connect-AuditServices([switch]$SkipSpo,[switch]$RequireSpo) {
+ Write-Host '--- Authentication preflight: independent Exchange, Graph and SPO processes ---' -ForegroundColor Cyan
+ $null=Start-AuthService 'EXO' @{UserPrincipalName=$AuthUserPrincipalName}
+ $orgConfig=Invoke-AuthRpc 'EXO' 'Get-OrganizationConfig'
+ $onmicrosoftDomain=(([string](Auth-Field $orgConfig 'Name')) -split '\.')[0]
+ if (-not $onmicrosoftDomain) {
+  $accepted=@(Invoke-AuthRpc 'EXO' 'Get-AcceptedDomain' | Where-Object { $_.DomainName -like '*.onmicrosoft.com' -and $_.DomainName -notlike '*.mail.onmicrosoft.com' })
+  if ($accepted.Count -gt 0) {$onmicrosoftDomain=($accepted[0].DomainName -split '\.')[0]}
+ }
+ if (-not $onmicrosoftDomain) { throw 'Could not discover the tenant SharePoint name.' }
+ $rootUrl="https://$onmicrosoftDomain.sharepoint.com"
+ $graphScopes=@('Reports.Read.All','Sites.Read.All')
+ if ($ResolveGraphUserIdentities) {$graphScopes+='User.ReadBasic.All'}
+ # Constrain Graph to the EXO tenant when it can be identified, and verify again after login.
+ $exoConnections=@(Invoke-AuthRpc 'EXO' 'Get-ConnectionInformation' | Where-Object { ([string](Auth-Field $_ 'State')) -eq 'Connected' -and ([string](Auth-Field $_ 'TenantID')) })
+ if ($exoConnections.Count -eq 0) { throw 'Cannot identify authenticated Exchange tenant.' }
+ $exoTenant=[string](Auth-Field $exoConnections[0] 'TenantID')
+ Assert-AuthTenant $exoConnections $exoTenant 'Exchange Online'
+ $null=Start-AuthService 'GRAPH' @{Scopes=$graphScopes;TenantId=$exoTenant;UserPrincipalName=$AuthUserPrincipalName}
+ $mgCtx=Invoke-AuthRpc 'GRAPH' 'Get-MgContext'
+ $tenant=[string](Auth-Field $mgCtx 'TenantId'); $account=[string](Auth-Field $mgCtx 'Account')
+ if (-not $tenant -or -not $account) { throw 'Cannot identify Graph checkpoint owner.' }
+ Assert-AuthTenant $exoConnections $tenant 'Exchange Online'
+ Write-AuthLog "Verified EXO/Graph tenant: $tenant; Graph account: $account"
+ $spoConnected=$false
+ if (-not $SkipSpo) {
+  try { $null=Start-AuthService 'SPO' @{AdminUrl="https://$onmicrosoftDomain-admin.sharepoint.com"}; $spoConnected=$true }
+  catch { if ($RequireSpo) { throw }; Write-Warning "SPO optional site metadata unavailable: $($_.Exception.Message). Explicit Graph site inventory will still be required." }
+ } else { Write-AuthLog 'SPO discovery already checkpointed; no additional SPO sign-in required.' }
+ return [pscustomobject]@{Organization=$orgConfig;Domain=$onmicrosoftDomain;RootUrl=$rootUrl;GraphScopes=$graphScopes;GraphContext=$mgCtx;TenantId=$tenant;Account=$account;SpoConnected=$spoConnected}
+}
+function Test-AuthIsolationSuite {
+ $testRoot=Join-Path ([IO.Path]::GetTempPath()) ('SPAudit_AuthTest_'+[guid]::NewGuid().ToString('N'))
+ try {
+  Initialize-AuthSuite $testRoot
+  $worker=Start-AuthChild @{Service='MOCK';Action='MOCK';HostExe=(Get-AuthHost 'MOCK')}
+  if (-not $worker.Ready.Success) { throw "Mock child failed: $($worker.Ready.Error.Message)" }
+  $script:AuthWorkers['MOCK']=$worker
+  $info=Invoke-AuthRpc 'MOCK' 'MockInfo'
+  if ($info.Pid -eq $PID -or $info.ParentPid -ne $PID) { throw 'Process isolation test failed.' }
+  foreach ($n in @(0,1,3)) {
+   $rows=@(Invoke-AuthRpc 'MOCK' 'MockRows' @{Count=$n})
+   if ($rows.Count -ne $n) { throw "Cardinality test failed: expected $n, got $($rows.Count)." }
+   if ($n -gt 0 -and ($rows[0].When -isnot [datetime] -or @($rows[0].Nested.Values).Count -ne 3)) { throw 'Date or nested-data transport test failed.' }
+  }
+  $emptyGraph=Invoke-AuthRpc 'MOCK' 'MockGraphPage'
+  $valueProperty=$emptyGraph.PSObject.Properties['value']
+  if ($null -eq $valueProperty -or $null -eq $valueProperty.Value -or @($valueProperty.Value).Count -ne 0 -or -not (Auth-Field $emptyGraph '@odata.deltaLink')) { throw 'Empty Graph collection / deltaLink transport test failed.' }
+  $caught=$false
+  try { Invoke-AuthRpc 'MOCK' 'MockError' | Out-Null } catch { $err=Get-RemoteErrorFields $_.Exception; $caught=($err.Status -eq 429 -and $err.Transport) }
+  if (-not $caught) { throw 'Remote HTTP/transient error propagation test failed.' }
+  $file=Join-Path $script:AuthRunDir 'mock.txt'
+  Invoke-AuthRpc 'MOCK' 'MockFile' @{Path=$file} | Out-Null
+  if ([IO.File]::ReadAllText($file) -ne 'mock file payload') { throw 'File output test failed.' }
+  $denied=$false; try { Invoke-AuthRpc 'MOCK' 'Remove-Item' @{Path=$file} | Out-Null } catch { $denied=$_.Exception.Message -like '*not allowed*' }
+  if (-not $denied -or -not [IO.File]::Exists($file)) { throw 'Worker command allowlist test failed.' }
+  Stop-AuthWorkers
+  Write-Host 'PASS: isolated child PID, empty/single/multiple results, nested values, empty Graph collections, UTC dates, HTTP errors, file output, command allowlist and shutdown.' -ForegroundColor Green
+  Write-Host "Test log: $script:AuthLogPath"
+ } finally { Stop-AuthWorkers }
+}
+
 $culture = [System.Globalization.CultureInfo]::InvariantCulture
 $zeroGuid = '00000000-0000-0000-0000-000000000000'
-$scriptVersion = '4.3.1b-NativeSQLite-GraphMetadata-RegexOnly'
+$scriptVersion = '4.3.2-NativeSQLite-IsolatedAuth-RegexOnly'
 $requestedAuditDays = $AuditDays
 $effectiveAuditDays = $AuditDays
 $retentionDays = 0
@@ -245,6 +909,31 @@ function Matches-SelectedSite([object]$value, [switch]$Exact) {
   }
  }
  return $false
+}
+function Normalize-AuditSiteGuid([object]$value) {
+ $g = [guid]::Empty
+ if ([guid]::TryParse((Str $value),[ref]$g) -and $g -ne [guid]::Empty) { return $g.ToString('D').ToLowerInvariant() }
+ return ''
+}
+function Resolve-AuditSiteScope([object]$siteUrl,[object]$objectUrl,[object]$siteGuid,[hashtable]$knownSites,[bool]$selectedOnly) {
+ $g = Normalize-AuditSiteGuid $siteGuid
+ $u = UrlKey $siteUrl
+ if ($g -and $knownSites.ContainsKey($g)) {
+  # The selected Graph site collection GUID is stronger evidence than an old or alias URL.
+  $canonical = UrlKey $knownSites[$g]
+  if ($canonical) {
+   $rescued = (-not $u) -or ($selectedOnly -and -not (Matches-SelectedSite $u))
+   return [pscustomobject]@{SiteUrl=$canonical;SiteGuid=$g;Status='MATCHED';GuidRecovered=[bool]$rescued}
+  }
+ }
+ if (-not $u) {
+  $obj = UrlKey $objectUrl
+  if ($obj -match '^(https?://[^/]+/(?:sites|teams|personal)/[^/]+)') { $u = $Matches[1] }
+  elseif ($obj -match '^(https?://[^/]+)') { $u = $Matches[1] }
+ }
+ if (-not $u) { return [pscustomobject]@{SiteUrl='';SiteGuid=$g;Status='MISSING_SITE';GuidRecovered=$false} }
+ $status = if ($selectedOnly -and -not (Matches-SelectedSite $u)) {'OTHER_SITE'} else {'MATCHED'}
+ return [pscustomobject]@{SiteUrl=$u;SiteGuid=$g;Status=$status;GuidRecovered=$false}
 }
 function JsonProp([object]$obj, [string]$field) {
  if ($null -eq $obj) { return '' }
@@ -338,6 +1027,29 @@ function Protect-CheckpointDirectory([string]$path) {
   Write-Warning "Checkpoint directory access could not be restricted: $($_.Exception.Message)."
  }
 }
+# Local-only tests and standalone authentication diagnostics do not touch scan checkpoints.
+if ($TestAuthIsolation) { Test-AuthIsolationSuite; return }
+if ($DiagnoseAuth) {
+ try {
+  Initialize-AuthSuite $BasePath
+  $diagnosis=Connect-AuditServices
+  $cmdInfo=Invoke-AuthRpc 'EXO' 'CommandInfo' @{Name='Search-UnifiedAuditLog'}
+  if (-not $cmdInfo.Exists) { throw 'Search-UnifiedAuditLog is not available in the authenticated Exchange worker.' }
+  $probeEnd=[datetime]::UtcNow; $probeStart=$probeEnd.AddDays(-7)
+  Write-Host 'Testing one independent, read-only Purview page (last 7 days, up to 100 records)...'
+  $probe=@(Invoke-AuthRpc 'EXO' 'Search-UnifiedAuditLog' @{StartDate=$probeStart;EndDate=$probeEnd;RecordType='SharePointFileOperation';SessionId=('SPAuditDiag_'+[guid]::NewGuid().ToString('N'));SessionCommand='ReturnLargeSet';ResultSize=100})
+  Write-AuthLog "Purview probe returned $($probe.Count) records; this is a single diagnostic page, not the audit total."
+  if ($probe.Count -eq 0) { Write-Warning 'Purview probe returned zero raw events. Authentication is working, but audit event availability requires separate verification.' }
+  $probeUrl=if ($searchOnUrls.Count -gt 0) { $uri=[uri]$searchOnUrls[0]; if ($uri.AbsolutePath -eq '/') { 'https://graph.microsoft.com/v1.0/sites/'+$uri.Host } else { 'https://graph.microsoft.com/v1.0/sites/'+$uri.Host+':'+$uri.AbsolutePath } } else { 'https://graph.microsoft.com/v1.0/sites/root' }
+  $graphProbe=Invoke-AuthRpc 'GRAPH' 'Invoke-MgGraphRequest' @{Method='GET';Uri=$probeUrl;OutputType='PSObject'}
+  if (-not (Auth-Field $graphProbe 'id')) { throw 'Graph site probe did not return a site identifier.' }
+  Write-AuthLog 'Graph site GET probe succeeded.'
+  if ($diagnosis.SpoConnected) { Write-AuthLog 'SPO interactive connection succeeded.' } else { Write-Warning 'SPO was unavailable; explicit -SearchOn scans may still work. All-sites discovery requires complete SPO access.' }
+  Write-Host 'AUTHENTICATION PREFLIGHT PASSED (Exchange + Graph). No scan database or audit report was changed.' -ForegroundColor Green
+ } finally { Stop-AuthWorkers }
+ return
+}
+
 function Start-CheckpointDb {
  if ($env:OS -ne 'Windows_NT') { throw 'Native SQLite edition requires Windows.' }
  if ($ExecutionContext.SessionState.LanguageMode -ne 'FullLanguage') { throw 'Native SQLite requires FullLanguage mode and Add-Type permission.' }
@@ -525,6 +1237,25 @@ function Db-Dispatch([hashtable]$request) {
  'note' {return @{notes=@(Db-Journal $r.message)}}
  'task' {Db-Task $r.task;return @{}}
  'list' {$rows=Db-Q 'SELECT key FROM checkpoints WHERE run_id=? AND key>=? AND key<? ORDER BY key' @($run,$r.prefix,($r.prefix+[char]::ConvertFromUtf32(0x10ffff)));return @{keys=@(foreach($row in $rows){$row.key})}}
+ 'reopen_completed_run' {
+  $archiveKey='invalidated/'+[guid]::NewGuid().ToString('N')+'/RunComplete.xml'
+  $null=Db-Q "UPDATE checkpoints SET key=? WHERE run_id=? AND key='RunComplete.xml'" @($archiveKey,$run)
+  $null=Db-Q "UPDATE runs SET status='IN_PROGRESS' WHERE run_id=?" @($run)
+  return @{}
+ }
+ 'refresh_audit' {
+  $marker='AuditRefresh_v431d.xml'
+  $status=Db-Scalar 'SELECT status FROM runs WHERE run_id=?' @($run)
+  $exists=$null -ne (Db-Scalar 'SELECT 1 FROM checkpoints WHERE run_id=? AND key=?' @($run,$marker))
+  if ($exists -and $status -ne 'COMPLETED') { return @{started=$false;intervals=0} }
+  $archivePrefix='invalidated/'+[guid]::NewGuid().ToString('N')+'/'
+  $n=Db-Scalar "SELECT COUNT(*) FROM checkpoints WHERE run_id=? AND key GLOB 'audit_*/Complete.xml'" @($run)
+  $null=Db-Q "UPDATE checkpoints SET key=?||key WHERE run_id=? AND (key GLOB 'audit_*/Complete.xml' OR key='RunComplete.xml')" @($archivePrefix,$run)
+  $null=Db-Q "UPDATE request_queue SET state='RETRY_PENDING',updated_utc=? WHERE run_id=? AND kind='AUDIT_INTERVAL' AND state='COMPLETED'" @((Db-Now),$run)
+  $null=Db-Q "UPDATE runs SET status='IN_PROGRESS' WHERE run_id=?" @($run)
+  Db-Put $marker ([System.Management.Automation.PSSerializer]::Serialize([pscustomobject]@{StartedUtc=(Db-Now);ArchivedIntervals=$n},10))
+  return @{started=$true;intervals=$n;notes=@(Db-Journal "AUDIT REFRESH archived $n completion markers; preserved all raw pages and inventory")}
+ }
  'supersede_audit_pages' {$prefix='auditpage:'+$r.interval_key+':';$null=Db-Q "UPDATE request_queue SET state='SUPERSEDED',updated_utc=? WHERE run_id=? AND kind='AUDIT_PAGE' AND state IN ('PENDING','IN_PROGRESS','RETRY_PENDING','FAILED_PERMANENT') AND task_key>=? AND task_key<?" @((Db-Now),$run,$prefix,($prefix+[char]::ConvertFromUtf32(0x10ffff)));return @{}}
  'invalidate' {$prefix='invalidated/'+[guid]::NewGuid().ToString('N')+'/';foreach($key in $r['keys']){$null=Db-Q 'UPDATE checkpoints SET key=? WHERE run_id=? AND key=?' @(($prefix+$key),$run,$key);if($key.StartsWith('graph_') -and $key.EndsWith('.xml')){$null=Db-Q "UPDATE request_queue SET state='INVALIDATED',updated_utc=? WHERE run_id=? AND task_key=?" @((Db-Now),$run,('graph:'+$key.Substring(6,$key.Length-10)))}};return @{}}
  'inventory_reset_library' {$null=Db-Q 'DELETE FROM inventory_items WHERE run_id=? AND library_key=?' @($run,$r['library_key']);$null=Db-Q 'DELETE FROM delta_latest WHERE run_id=? AND library_key=?' @($run,$r['library_key']);return @{}}
@@ -702,6 +1433,38 @@ function Test-NativeStorage {
   $null=Db-Call @{op='event_add';rows=@(@{event_key='record1';event=@{RecordId='record1'};keys=@(@{kind='ID';key='file-id'},@{kind='URL';key='url'})})}
   if((Db-Call @{op='event_lookup';id_key='file-id';url=''}).rows.Count -ne 1){throw 'ID matching failed'}
   if((Db-Call @{op='event_lookup';id_key='missing';url='url'}).mode -ne 'URL_FALLBACK'){throw 'URL matching failed'}
+  $null=Db-Call @{op='put';key='RunComplete.xml';payload='completed run'}
+  $null=Db-Call @{op='reopen_completed_run'}
+  if((Db-Call @{op='exists';key='RunComplete.xml'}).exists -or -not (Db-Call @{op='exists';key='test.xml'}).exists){throw 'Reopen completed scan did not preserve checkpoints'}
+  if((Db-Scalar 'SELECT status FROM runs WHERE run_id=?' @($initialRun)) -ne 'IN_PROGRESS'){throw 'Reopened scan status incorrect'}
+  $null=Db-Call @{op='put';key='audit_empty/Complete.xml';payload='zero audit records'}
+  $null=Db-Call @{op='put';key='audit_nonempty/Complete.xml';payload='retained audit records'}
+  $null=Db-Call @{op='invalidate';keys=@('audit_empty/Complete.xml')}
+  if((Db-Call @{op='exists';key='audit_empty/Complete.xml'}).exists -or -not (Db-Call @{op='exists';key='audit_nonempty/Complete.xml'}).exists){throw 'Empty interval invalidation did not preserve other checkpoints'}
+  # Audit refresh must be atomic, retain raw data and be idempotent on interruption.
+  $null=Db-Call @{op='put';key='audit_nonempty/SPAudit_test/Page_000001.xml';payload='preserved audit page'}
+  $null=Db-Call @{op='put';key='audit_split/Split.xml';payload='preserved split'}
+  $null=Db-Call @{op='put';key='inventory_site_test.xml';payload='preserved inventory'}
+  $refreshTest=Db-Call @{op='refresh_audit'}
+  if(-not $refreshTest.started -or $refreshTest.intervals -ne 1){throw 'Audit refresh initialization failed'}
+  if((Db-Call @{op='exists';key='audit_nonempty/Complete.xml'}).exists){throw 'Audit completion marker was not archived'}
+  foreach($preservedKey in @('audit_nonempty/SPAudit_test/Page_000001.xml','audit_split/Split.xml','inventory_site_test.xml','test.xml')){
+   if(-not (Db-Call @{op='exists';key=$preservedKey}).exists){throw "Audit refresh lost $preservedKey"}
+  }
+  $null=Db-Call @{op='put';key='audit_nonempty/Complete.xml';payload='newly completed interval'}
+  $again=Db-Call @{op='refresh_audit'}
+  if($again.started -or -not (Db-Call @{op='exists';key='audit_nonempty/Complete.xml'}).exists){throw 'Audit refresh repeated after interruption'}
+  # Check GUID matching against old site URL, missing SiteUrl, and an unrelated site.
+  $searchOnUrls=@('https://test.sharepoint.com/sites/target')
+  $known=@{'a1111111-1111-1111-1111-111111111111'=$searchOnUrls[0]}
+  $scopeTest=Resolve-AuditSiteScope 'https://test.sharepoint.com/sites/oldname' '' '{a1111111-1111-1111-1111-111111111111}' $known $true
+  if($scopeTest.Status -ne 'MATCHED' -or -not $scopeTest.GuidRecovered -or $scopeTest.SiteUrl -ne $searchOnUrls[0]){throw 'GUID alias recovery failed'}
+  $scopeTest=Resolve-AuditSiteScope '' '' 'a1111111-1111-1111-1111-111111111111' $known $true
+  if($scopeTest.Status -ne 'MATCHED' -or -not $scopeTest.GuidRecovered){throw 'GUID missing URL recovery failed'}
+  $scopeTest=Resolve-AuditSiteScope 'https://test.sharepoint.com/sites/unrelated' '' 'b1111111-1111-1111-1111-111111111111' $known $true
+  if($scopeTest.Status -ne 'OTHER_SITE'){throw 'Unrelated site incorrectly accepted'}
+  $scopeTest=Resolve-AuditSiteScope '' 'https://test.sharepoint.com/sites/target/Documents/a.docx' '' $known $true
+  if($scopeTest.Status -ne 'MATCHED'){throw 'URL fallback failed'}
   $null=Db-Call @{op='close'};$script:dbProcess.Dispose();$script:dbProcess=$null
   Start-CheckpointDb
   if($script:dbProcess.Run -ne $initialRun -or -not (Db-Call @{op='exists';key='batch.xml'}).exists){throw 'Database resume failed'}
@@ -744,7 +1507,8 @@ if ($Online) {
  if (Test-Checkpoint $manifestPath) {
   if (Test-Checkpoint (Join-Path $script:scanDir 'RunComplete.xml')) {
    $finished = Read-Checkpoint (Join-Path $script:scanDir 'RunComplete.xml')
-   throw "Previous scan completed: $($finished.OutputPath). Use -NewScan for a new audit."
+   if (-not ($RecheckEmptyAuditIntervals -or $RefreshAudit)) { throw "Previous scan completed: $($finished.OutputPath). Use -NewScan for a new audit, -RefreshAudit for an audit-only refresh, or -RecheckEmptyAuditIntervals for cached empty intervals." }
+   Write-Host "Rechecking completed scan: $($finished.OutputPath). Prior reports and inventory remain preserved."
   }
   $run = Read-Checkpoint $manifestPath
   # Compare saved option values, not the formatting of the JSON signature.
@@ -786,7 +1550,7 @@ if ($Online) {
 # ===== Graph data collection (real inventory, including files with NO events) ===
 function Set-InventoryGraphContext {
  # SDK retries honor Retry-After; outer retries cover transport cancellation.
- Set-MgRequestContext -ClientTimeout $GraphRequestTimeoutSeconds -MaxRetry 2 -RetryDelay 3 -RetriesTimeLimit $GraphRequestTimeoutSeconds -ErrorAction Stop | Out-Null
+ Invoke-AuthRpc 'GRAPH' 'Set-MgRequestContext' @{ClientTimeout=$GraphRequestTimeoutSeconds;MaxRetry=2;RetryDelay=3;RetriesTimeLimit=$GraphRequestTimeoutSeconds} | Out-Null
  Write-Host "  Graph HTTP timeout: ${GraphRequestTimeoutSeconds}s; SDK retries: 2; outer attempts: $(if ($GraphMaxAttempts -eq 0) { 'unlimited transient retries' } else { $GraphMaxAttempts })"
 }
 function Invoke-GraphRead([string]$requestUrl, [string]$OutputFilePath = '') {
@@ -811,10 +1575,10 @@ function Invoke-GraphRead([string]$requestUrl, [string]$OutputFilePath = '') {
   Scan-Note "GRAPH ATTEMPT $requestPath key=$(CacheKey $requestUrl) attempt=$attempt"
   try {
    if ($OutputFilePath) {
-    Invoke-MgGraphRequest -Method GET -Uri $requestUrl -OutputFilePath $OutputFilePath -ErrorAction Stop | Out-Null
+    Invoke-AuthRpc 'GRAPH' 'Invoke-MgGraphRequest' @{Method='GET';Uri=$requestUrl;OutputFilePath=$OutputFilePath} | Out-Null
     $result = $null
    } else {
-    $result = Invoke-MgGraphRequest -Method GET -Uri $requestUrl -OutputType PSObject -ErrorAction Stop
+    $result = Invoke-AuthRpc 'GRAPH' 'Invoke-MgGraphRequest' @{Method='GET';Uri=$requestUrl;OutputType='PSObject'}
     if ($null -eq $result) { throw 'Graph GET returned no response object; no checkpoint was committed.' }
    }
    $received = $true
@@ -829,10 +1593,11 @@ function Invoke-GraphRead([string]$requestUrl, [string]$OutputFilePath = '') {
    $lastError = $_.Exception.Message
    Scan-Note "GRAPH REQUEST FAILED $requestPath attempt=$attempt"
    $elapsed = [math]::Round($timer.Elapsed.TotalSeconds,1)
-   $status = 0
-   $retryAfter = 0
+   $remoteError = Get-RemoteErrorFields $_.Exception
+   $status = $remoteError.Status
+   $retryAfter = $remoteError.RetryAfter
    $ex = $_.Exception
-   $transportFailure = $false
+   $transportFailure = $remoteError.Transport
    while ($null -ne $ex) {
     if ($ex -is [System.OperationCanceledException] -or $ex -is [System.TimeoutException] -or $ex -is [System.Net.Http.HttpRequestException] -or $ex -is [System.Net.WebException] -or $ex -is [System.IO.IOException]) { $transportFailure = $true }
     $response = Field $ex 'Response'
@@ -1032,7 +1797,7 @@ function LoadCsvFiles([string]$basePath, [string]$pattern, [string]$description)
  return ,$result
 }
 
-Write-Host '===== SharePoint Multi-Site Inactivity Audit v4.3.1 (SQLite + Delta Inventory + Evidence) ====='
+Write-Host '===== SharePoint Multi-Site Inactivity Audit v4.3.2 (SQLite + Isolated Authentication) ====='
 Write-Host "BasePath: $BasePath"
 Write-Host "AuditDays: $AuditDays"
 if ($CreatedRange -ne '') { Write-Host "CreatedRange: $CreatedRange" }
@@ -1056,206 +1821,40 @@ if ($Online) {
   Write-Host "Created output directory: $BasePath"
  }
 
- # --- 0b: Install / import required modules ---
- Write-Host '--- Checking required PowerShell modules ---'
- # Graph + EXO are required; SPO is optional (may not work in PS7)
- $requiredModules = @('Microsoft.Graph.Authentication', 'ExchangeOnlineManagement')
- $optionalModules = @('Microsoft.Online.SharePoint.PowerShell')
-
- foreach ($modName in $requiredModules) {
-  if (-not (Get-Module -ListAvailable -Name $modName -ErrorAction SilentlyContinue)) {
-   Write-Host "  Installing $modName (this may take a minute)..."
-   try {
-    Install-Module -Name $modName -Scope CurrentUser -Force -AllowClobber -ErrorAction Stop
-    Write-Host "  Installed $modName OK"
-   } catch {
-    throw "Failed to install $modName. Run PowerShell as Admin or install manually: Install-Module $modName -Scope CurrentUser"
-   }
-  } else {
-   Write-Host "  $modName : already installed"
-  }
-  Import-Module $modName -ErrorAction Stop
+ # --- 0b/0c: diagnose, repair and authenticate in isolated child processes ---
+ Initialize-AuthSuite $BasePath
+ $skipSpoAuth=$false
+ $cachedDiscoveryPath=Join-Path $script:scanDir 'SpoDiscovery.xml'
+ if (Test-Checkpoint $cachedDiscoveryPath) {
+  $cachedDiscovery=Read-Checkpoint $cachedDiscoveryPath
+  $skipSpoAuth=$hasSelectedSites -or [bool](Field $cachedDiscovery 'Complete')
  }
-
- $spoModuleAvailable = $false
- foreach ($modName in $optionalModules) {
-  if (-not (Get-Module -ListAvailable -Name $modName -ErrorAction SilentlyContinue)) {
-   Write-Host "  Installing $modName..."
-   try {
-    Install-Module -Name $modName -Scope CurrentUser -Force -AllowClobber -ErrorAction Stop
-    Write-Host "  Installed $modName OK"
-   } catch {
-    Write-Warning "  Could not install $modName (optional -- Graph Reports API will be used instead)"
-    continue
-   }
-  } else {
-   Write-Host "  $modName : already installed"
-  }
-  try {
-   Import-Module $modName -ErrorAction Stop
-   $spoModuleAvailable = $true
-  } catch {
-   Write-Warning "  Could not load $modName (optional): $_"
-  }
- }
- Write-Host ''
-
- # --- 0c: Connect to M365 services ---
- # Disconnect current PowerShell sessions only. Never delete system/Windows token caches.
- Write-Host '--- Closing existing in-process M365 sessions ---'
- try { Disconnect-ExchangeOnline -Confirm:$false -ErrorAction SilentlyContinue } catch { }
- try { Disconnect-SPOService -ErrorAction SilentlyContinue } catch { }
- try { Disconnect-MgGraph -ErrorAction SilentlyContinue } catch { }
- Write-Host ''
-
- # Connect Exchange Online first (no URL needed -- auto-discovers from your login)
- Write-Host '--- Connecting to Exchange Online ---'
- Write-Host '  (A browser window will open -- sign in with your admin account)'
- $exoConnected = $false
-
- # Attempt 1: Default browser-based auth
- try {
-  Connect-ExchangeOnline -ShowBanner:$false -ErrorAction Stop
-  Write-Host '  Exchange Online connected OK'
-  $exoConnected = $true
- } catch {
-  Write-Warning "  Default EXO auth failed: $($_.Exception.Message)"
- }
-
- # Attempt 2: Force fresh auth with -UseDeviceAuthentication (opens URL to paste in browser)
- if (-not $exoConnected) {
-  Write-Host '  Trying device code authentication (copy the code and paste in browser)...'
-  try {
-   Connect-ExchangeOnline -ShowBanner:$false -Device -ErrorAction Stop
-   Write-Host '  Exchange Online connected OK (device code auth)'
-   $exoConnected = $true
-  } catch {
-   Write-Warning "  Device code auth failed: $($_.Exception.Message)"
-  }
- }
-
- # Attempt 3: Credential prompt (username + password -- works without any browser/webview)
- if (-not $exoConnected) {
-  Write-Host '  Trying credential-based authentication...'
-  try {
-   $exoCred = Get-Credential -Message 'Enter your M365 admin email and password'
-   Connect-ExchangeOnline -ShowBanner:$false -Credential $exoCred -ErrorAction Stop
-   Write-Host '  Exchange Online connected OK (credential auth)'
-   $exoConnected = $true
-  } catch {
-   Write-Warning "  Credential auth failed: $($_.Exception.Message)"
-  }
- }
-
- if (-not $exoConnected) {
-  throw @"
-Exchange Online connection failed after all attempts.
-Check the sign-in error, MFA/Conditional Access, Exchange permissions and
-ExchangeOnlineManagement module version. Close the current PowerShell session,
-then retry in Windows PowerShell 5.1 if the module is unsupported in PowerShell 7.
-Do not delete Windows credential or token caches as a blanket workaround.
-"@
- }
-
- # Auto-discover tenant name from the organization config
- Write-Host '--- Auto-discovering tenant SharePoint URL ---'
- try {
-  $orgConfig = Get-OrganizationConfig -ErrorAction Stop
-  $onmicrosoftDomain = ($orgConfig.Name -split '\.')[0]
-  if (-not $onmicrosoftDomain) {
-   # Fallback: look at accepted domains
-   $acceptedDomains = Get-AcceptedDomain -ErrorAction Stop | Where-Object { $_.DomainName -like '*.onmicrosoft.com' -and $_.DomainName -notlike '*.mail.onmicrosoft.com' }
-   if ($acceptedDomains) {
-    $onmicrosoftDomain = ($acceptedDomains[0].DomainName -split '\.')[0]
-   }
-  }
-  if (-not $onmicrosoftDomain) {
-   Disconnect-ExchangeOnline -Confirm:$false -ErrorAction SilentlyContinue
-   throw 'Could not auto-discover tenant name. Please check your login account.'
-  }
-  $rootUrl = "https://$onmicrosoftDomain.sharepoint.com"
-  Write-Host "  Tenant: $onmicrosoftDomain"
-  Write-Host "  SharePoint root: $rootUrl"
- } catch {
-  if ($_.Exception.Message -notlike '*auto-discover*') {
-   Disconnect-ExchangeOnline -Confirm:$false -ErrorAction SilentlyContinue
-   throw "Tenant discovery failed: $_"
-  }
-  throw
- }
-
- # --- Connect to SharePoint Online Management Shell (optional -- may fail in PS7) ---
- $spoConnected = $false
- if ($spoModuleAvailable) {
-  Write-Host ''
-  Write-Host '--- Connecting to SharePoint Online (SPO Management Shell) ---'
-  $spoAdminUrl = "https://$onmicrosoftDomain-admin.sharepoint.com"
-  Write-Host "  Admin URL: $spoAdminUrl"
-
-  # Attempt 1: Default modern auth
-  try {
-   Connect-SPOService -Url $spoAdminUrl -ErrorAction Stop
-   Write-Host '  SharePoint Online connected OK'
-   $spoConnected = $true
-  } catch {
-   Write-Warning "  Default SPO auth failed: $($_.Exception.Message)"
-  }
-
-  # Attempt 2: Credential prompt (works without webview)
-  if (-not $spoConnected) {
-   Write-Host '  Falling back to credential prompt...'
-   try {
-    $cred = Get-Credential -Message "Enter your SharePoint Admin credentials for $spoAdminUrl"
-    Connect-SPOService -Url $spoAdminUrl -Credential $cred -ErrorAction Stop
-    Write-Host '  SharePoint Online connected OK (credential prompt)'
-    $spoConnected = $true
-   } catch {
-    Write-Warning "  Credential-based auth also failed: $($_.Exception.Message)"
-   }
-  }
- }
-
- if (-not $spoConnected) {
-  Write-Host ''
-  Write-Warning '  SPO Management Shell unavailable or failed (common in PowerShell 7).'
-  Write-Warning '  Site discovery will use Graph Reports API instead (admin-level, sees all sites).'
-  if ($PSVersionTable.PSVersion.Major -ge 7) {
-   Write-Host '  TIP: For SPO module support, run in Windows PowerShell 5.1 (powershell.exe)'
-  }
-  Write-Host ''
- }
-
- # --- Connect to Microsoft Graph (Reports API + site discovery when SPO fails) ---
- Write-Host ''
- Write-Host '--- Connecting to Microsoft Graph ---'
- Write-Host '  (A browser window may open to consent to required scopes)'
- $graphConnected = $false
- $graphScopes = @('Reports.Read.All', 'Sites.Read.All')
- if ($ResolveGraphUserIdentities) { $graphScopes += 'User.ReadBasic.All' }
- Write-Host ('  Graph permissions: ' + ($graphScopes -join ', '))
-
- try {
-  Connect-MgGraph -Scopes $graphScopes -NoWelcome -ErrorAction Stop
-  Set-InventoryGraphContext
-  $mgCtx = Get-MgContext
-  Write-Host "  Microsoft Graph connected OK (Account: $($mgCtx.Account))"
-  Write-Host "  Scopes: $($mgCtx.Scopes -join ', ')"
-  $graphConnected = $true
- } catch {
-  Write-Warning "Microsoft Graph connection failed (non-fatal): $_"
-  Write-Warning 'Site usage reports from Graph will be unavailable. Continuing with SPO + Audit data.'
- }
- Write-Host ''
-
- if (-not $graphConnected) { throw 'Graph connection required for resumable inventory.' }
- $currentTenant = Str (Field $mgCtx 'TenantId')
- $currentAccount = Str (Field $mgCtx 'Account')
- if (-not $currentTenant -or -not $currentAccount) { throw 'Cannot identify Graph checkpoint owner.' }
+ $authentication=Connect-AuditServices -SkipSpo:$skipSpoAuth -RequireSpo:(-not $hasSelectedSites -and -not $skipSpoAuth)
+ $orgConfig=$authentication.Organization
+ $onmicrosoftDomain=$authentication.Domain
+ $rootUrl=$authentication.RootUrl
+ $graphScopes=@($authentication.GraphScopes)
+ $mgCtx=$authentication.GraphContext
+ $currentTenant=[string]$authentication.TenantId
+ $currentAccount=[string]$authentication.Account
+ $spoConnected=[bool]$authentication.SpoConnected
+ $graphConnected=$true
  if ($run.TenantId -and ($run.TenantId -ne $currentTenant -or $run.Account -ne $currentAccount)) { throw 'Checkpoint tenant/account mismatch. Use a separate BasePath.' }
- $exoConnections = @(Get-ConnectionInformation -ErrorAction Stop | Where-Object { (Str (Field $_ 'State')) -eq 'Connected' -and (Str (Field $_ 'TenantID')) })
- if ($exoConnections.Count -eq 0) { throw 'Cannot verify Exchange Online tenant identity for checkpoint safety.' }
- foreach ($connection in $exoConnections) { if ((Str (Field $connection 'TenantID')) -ne $currentTenant) { throw 'Exchange Online and Graph tenant identities differ; refusing to mix audit and inventory data.' } }
+ Set-InventoryGraphContext
+ Write-Host "  Tenant: $onmicrosoftDomain; SharePoint root: $rootUrl"
+ Write-Host "  Graph permissions: $($graphScopes -join ', ')"
+ Write-Host '  Authentication preflight succeeded; continuing with the existing scan.' -ForegroundColor Green
  $null = Db-Call @{op='bind';tenant=$currentTenant;account=$currentAccount}
+ if ($RefreshAudit) {
+  # One transaction archives completion markers and records the refresh start.
+  # Graph pages, completed libraries/sites, historical events and raw audit pages are untouched.
+  $refresh = Db-Call @{op='refresh_audit'}
+  if ($refresh.started) { Write-Host "AUDIT REFRESH: $($refresh.intervals) completed audit intervals queued for fresh queries. Graph inventory and all raw pages preserved." -ForegroundColor Cyan }
+  else { Write-Host 'AUDIT REFRESH: resuming the interrupted refresh; newly completed intervals will be reused.' -ForegroundColor Cyan }
+ } elseif ($RecheckEmptyAuditIntervals -and (Test-Checkpoint (Join-Path $script:scanDir 'RunComplete.xml'))) {
+  $null = Db-Call @{op='reopen_completed_run'}
+  Scan-Note 'RECHECK: reopened completed run; previous reports and checkpoints retained.'
+ }
  $run.TenantId = $currentTenant; $run.Account = $currentAccount
  Save-Checkpoint $run $manifestPath
  Save-Checkpoint ([pscustomobject]@{TenantId=$currentTenant;RootUrl=$rootUrl;OrganizationName=(Str $orgConfig.Name)}) (Join-Path $script:scanDir 'TenantDiscovery.xml')
@@ -1277,10 +1876,10 @@ Do not delete Windows credential or token caches as a blanket workaround.
    } catch {
     try {
      # Request additional read-only scope in the same tenant; preserve inventory scopes.
-     $licenseCtx = Get-MgContext
-     Connect-MgGraph -TenantId $licenseCtx.TenantId -Scopes @($graphScopes + 'LicenseAssignment.Read.All') -NoWelcome -ErrorAction Stop
+     $licenseCtx = Invoke-AuthRpc 'GRAPH' 'Get-MgContext'
+     Invoke-AuthRpc 'GRAPH' 'Connect-MgGraph' @{TenantId=$licenseCtx.TenantId;Scopes=@($graphScopes + 'LicenseAssignment.Read.All');NoWelcome=$true} | Out-Null
      Set-InventoryGraphContext
-     $newCtx = Get-MgContext
+     $newCtx = Invoke-AuthRpc 'GRAPH' 'Get-MgContext'
      if ((Str (Field $newCtx 'TenantId')) -ne $currentTenant -or (Str (Field $newCtx 'Account')) -ne $currentAccount) { throw 'Graph account changed during license consent.' }
      $skus = @(Get-GraphPages 'https://graph.microsoft.com/v1.0/subscribedSkus')
      $skuReadOk = $true
@@ -1295,16 +1894,14 @@ Do not delete Windows credential or token caches as a blanket workaround.
    # SKU presence is not proof of per-user assignments or historical entitlement.
   }
   try {
-   if (-not (Get-Command Get-UnifiedAuditLogRetentionPolicy -ErrorAction SilentlyContinue)) {
-    if (-not (Get-Command Connect-IPPSSession -ErrorAction SilentlyContinue)) { throw 'Security and Compliance PowerShell connection unavailable.' }
-    Connect-IPPSSession -ErrorAction Stop | Out-Null
-   }
    $policyPath = Join-Path $script:scanDir 'RetentionPolicies.xml'
    if (Test-Checkpoint $policyPath) { $savedPolicies = Read-Checkpoint $policyPath; $policies = @($savedPolicies.Policies | ForEach-Object { $_ }) }
    else {
-    $policyConnections = @(Get-ConnectionInformation -ErrorAction Stop | Where-Object { (Str (Field $_ 'State')) -eq 'Connected' -and (Str (Field $_ 'TenantID')) })
-    foreach ($connection in $policyConnections) { if ((Str (Field $connection 'TenantID')) -ne $currentTenant) { throw 'Retention policy connection tenant mismatch.' } }
-    $policies = @(Get-UnifiedAuditLogRetentionPolicy -ErrorAction Stop)
+    # Compliance uses the same SDK as EXO but a separate process to avoid dynamic command collisions.
+    $null=Start-AuthService 'IPP' @{UserPrincipalName=$AuthUserPrincipalName}
+    $policyConnections=@(Invoke-AuthRpc 'IPP' 'Get-ConnectionInformation')
+    Assert-AuthTenant $policyConnections $currentTenant 'Purview Compliance'
+    $policies=@(Invoke-AuthRpc 'IPP' 'Get-UnifiedAuditLogRetentionPolicy')
     Save-Checkpoint ([pscustomobject]@{Policies=$policies}) $policyPath
    }
    $policyDurations = @(foreach ($policy in $policies) { Str (Field $policy 'RetentionDuration') })
@@ -1330,7 +1927,7 @@ Do not delete Windows credential or token caches as a blanket workaround.
  Write-Host '  Current licensing/policies do not prove historical coverage or user assignments.'
  if ($retentionStatus -eq 'CURRENT_CONFIG_ESTIMATE') { Write-Warning 'Previously changed licenses/policies may leave older retained records. Use -NoAuditRetentionClamp to avoid the estimate.' }
 
- $verifiedCtx = Get-MgContext
+ $verifiedCtx = Invoke-AuthRpc 'GRAPH' 'Get-MgContext'
  if ((Str (Field $verifiedCtx 'TenantId')) -ne $currentTenant -or (Str (Field $verifiedCtx 'Account')) -ne $currentAccount) { throw 'Graph context changed. Restart using original account.' }
  # --- 1: Export SharePoint site inventory + usage reports ---
  Write-Host '--- Phase 1: Exporting SharePoint site inventory ---'
@@ -1366,18 +1963,18 @@ Do not delete Windows credential or token caches as a blanket workaround.
   if ($hasSelectedSites) {
    foreach ($target in $searchOnUrls) {
     Write-Host "  Retrieving site: $target"
-    try { $spoSites += @(Get-SPOSite -Identity $target -Detailed -ErrorAction Stop) }
-    catch { try { $spoSites += @(Get-SPOSite -Identity $target -ErrorAction Stop) } catch { Write-Warning "Get-SPOSite for $target failed: $_" } }
+    try { $spoSites += @(Invoke-AuthRpc 'SPO' 'Get-SPOSite' @{Identity=$target;Detailed=$true}) }
+    catch { try { $spoSites += @(Invoke-AuthRpc 'SPO' 'Get-SPOSite' @{Identity=$target}) } catch { Write-Warning "Get-SPOSite for $target failed: $_" } }
    }
   } else {
    Write-Host '  Retrieving all site collections via Get-SPOSite -Detailed...'
    try {
-    $spoSites = @(Get-SPOSite -Limit All -Detailed -ErrorAction Stop)
+    $spoSites = @(Invoke-AuthRpc 'SPO' 'Get-SPOSite' @{Limit='All';Detailed=$true})
     $spoDiscoveryComplete = $true
    } catch {
     Write-Warning "Get-SPOSite -Detailed failed, trying without -Detailed: $_"
     try {
-     $spoSites = @(Get-SPOSite -Limit All -ErrorAction Stop)
+     $spoSites = @(Invoke-AuthRpc 'SPO' 'Get-SPOSite' @{Limit='All'})
      $spoDiscoveryComplete = $true
     } catch {
      Write-Warning "Get-SPOSite failed: $_"
@@ -1385,7 +1982,7 @@ Do not delete Windows credential or token caches as a blanket workaround.
    }
    # Also get OneDrive sites
    try {
-    $oneDriveSites = @(Get-SPOSite -IncludePersonalSite $true -Limit All -Filter "Url -like '-my.sharepoint.com'" -ErrorAction Stop)
+    $oneDriveSites = @(Invoke-AuthRpc 'SPO' 'Get-SPOSite' @{IncludePersonalSite=$true;Limit='All';Filter="Url -like '-my.sharepoint.com'"})
     if ($oneDriveSites.Count -gt 0) { Write-Host "  OneDrive personal sites found: $($oneDriveSites.Count)" }
    } catch { $spoDiscoveryComplete = $false; Write-Warning 'OneDrive site discovery failed.' }
   }
@@ -1779,6 +2376,22 @@ Do not delete Windows credential or token caches as a blanket workaround.
  Write-Host "  Audit window: $($auditStartDate.ToString('yyyy-MM-dd')) to $($auditEndDate.ToString('yyyy-MM-dd')) (retrieval; classification uses $effectiveAuditDays days)"
  Write-Host '  Using 7-day chunks, recursive split at 50k/session, and paging...'
  Write-Host '  Tenant-wide audit retrieval; selected sites filtered locally.'
+ Write-Host "  Recheck cached empty audit intervals: $([bool]$RecheckEmptyAuditIntervals)"
+ $auditCmd = Invoke-AuthRpc 'EXO' 'CommandInfo' @{Name='Search-UnifiedAuditLog'}
+ if (-not $auditCmd.Exists) { throw 'Search-UnifiedAuditLog is unavailable in the authenticated Exchange worker.' }
+ Write-Host "  Purview command source: $($auditCmd.Source); isolated EXO process; tenant: $currentTenant"
+ Write-Host "  Fixed UTC query window: $($auditStartDate.ToString('o')) .. $($auditEndDate.ToString('o'))"
+ # Site identity is taken from the completed Graph inventory, not inferred from audit URLs.
+ $auditSiteGuidToUrl = @{}
+ foreach ($siteStat in $inventorySiteStats) {
+  $g = Normalize-AuditSiteGuid $siteStat.SiteGuid
+  if ($g -and $siteStat.ScanStatus -eq 'Complete') { $auditSiteGuidToUrl[$g] = UrlKey $siteStat.SiteUrl }
+ }
+ Write-Host "  Graph site GUIDs available for audit filtering: $($auditSiteGuidToUrl.Count)"
+ if ($AuditHighCompleteness) {
+  if ($auditCmd.Parameters -notcontains 'HighCompleteness') { throw 'AuditHighCompleteness is not supported by the connected cmdlet. Remove that switch and resume; existing data is preserved.' }
+  Write-Host '  HighCompleteness requested for fresh audit queries only (preview; may be slower).'
+ }
  $audStage = Join-Path $BasePath '_audit.partial.csv'
  Init-StagedCsv $audStage @('RecordId','CreationDate','Operation','UserId','AuditData')
  $siteUrlToGuid = @{}
@@ -1802,28 +2415,13 @@ Do not delete Windows credential or token caches as a blanket workaround.
    $rawAuditData = Str (Field $record 'AuditData')
    $parsed = $null
    try { $parsed = $rawAuditData | ConvertFrom-Json -ErrorAction Stop } catch { $counts.BadJson++; continue }
-   $eventSiteUrl = Str (JsonProp $parsed 'SiteUrl')
-   $siteGuidValue = (Str (JsonProp $parsed 'Site')).ToLowerInvariant()
-   if (-not $eventSiteUrl -and $siteGuidValue) {
-    $siteMatch = @($inventorySiteStats | Where-Object { $_.SiteGuid -eq $siteGuidValue } | Select-Object -First 1)
-    if ($siteMatch.Count -gt 0) { $eventSiteUrl = Str $siteMatch[0].SiteUrl }
-   }
-   if (-not $eventSiteUrl) {
-    $objUrl = Str (JsonProp $parsed 'ObjectId')
-    if ($objUrl -match '^(https?://[^/]+/(sites|teams)/[^/]+)') { $eventSiteUrl = $Matches[1] }
-    elseif ($objUrl -match '^(https?://[^/]+)') { $eventSiteUrl = $Matches[1] }
-   }
-   if (-not $eventSiteUrl) { $counts.MissingSite++; continue }
-   $eventSiteKey = UrlKey $eventSiteUrl
-   $siteGuidValue = (Str (JsonProp $parsed 'Site')).ToLowerInvariant()
-   if ($siteGuidValue -and $siteGuidValue -ne $zeroGuid -and -not $siteUrlToGuid.ContainsKey($eventSiteKey)) {
-    $siteUrlToGuid[$eventSiteKey] = $siteGuidValue
-   }
-   if ($hasSelectedSites) {
-    if (-not (Matches-SelectedSite $eventSiteKey)) {
-     $counts.OtherSites++; continue
-    }
-   }
+   $scope = Resolve-AuditSiteScope (JsonProp $parsed 'SiteUrl') (JsonProp $parsed 'ObjectId') (JsonProp $parsed 'Site') $auditSiteGuidToUrl $hasSelectedSites
+   $eventSiteKey = $scope.SiteUrl
+   $siteGuidValue = $scope.SiteGuid
+   if ($siteGuidValue -and $eventSiteKey -and -not $siteUrlToGuid.ContainsKey($eventSiteKey)) { $siteUrlToGuid[$eventSiteKey] = $siteGuidValue }
+   if ($scope.Status -eq 'MISSING_SITE') { $counts.MissingSite++; continue }
+   if ($scope.Status -eq 'OTHER_SITE') { $counts.OtherSites++; continue }
+   if ($scope.GuidRecovered) { $counts.GuidRecovered++ }
    $recordId = Str (Field $record 'Identity')
    if (-not $recordId) { $recordId = JsonProp $parsed 'Id' }
    if (-not $recordId) { $recordId = 'MISSING_ID_' + (CacheKey $rawAuditData) }
@@ -1853,7 +2451,8 @@ Do not delete Windows credential or token caches as a blanket workaround.
 
  function Get-AuditRetryInfo([object]$errorRecord) {
   $message = [string]$errorRecord.Exception.Message
-  $status = 0; $retryAfter = 0; $transport = $false
+  $remoteError = Get-RemoteErrorFields $errorRecord.Exception
+  $status = $remoteError.Status; $retryAfter = $remoteError.RetryAfter; $transport = $remoteError.Transport
   $ex = $errorRecord.Exception
   while ($null -ne $ex) {
    if ($ex -is [System.OperationCanceledException] -or $ex -is [System.TimeoutException] -or $ex -is [System.Net.Http.HttpRequestException] -or $ex -is [System.Net.WebException] -or $ex -is [System.IO.IOException]) { $transport = $true }
@@ -1891,8 +2490,23 @@ Do not delete Windows credential or token caches as a blanket workaround.
   $sessionId = 'SPAudit_' + [guid]::NewGuid().ToString('N')
   $pageNum = 0
   $rawCount = 0
+  $auditResultSource = 'FRESH_QUERY'
+  $auditUsedHighCompleteness = 'UNKNOWN'
   if (Test-Checkpoint $donePath) {
+   $cached = Read-Checkpoint $donePath
+   if ($RecheckEmptyAuditIntervals -and -not $RefreshAudit -and [long]$cached.Raw -eq 0) {
+    $null = Db-Call @{op='invalidate';keys=@((Checkpoint-Key $donePath))}
+    $auditResultSource = 'RECHECKED_EMPTY'
+    Write-Host "  Requery cached zero-raw interval: $intervalLabel" -ForegroundColor Cyan
+    Scan-Note "AUDIT RECHECK EMPTY $intervalLabel"
+   }
+  }
+  if (Test-Checkpoint $donePath) {
+   $auditResultSource = 'CHECKPOINT'
    $committedInterval = Read-Checkpoint $donePath
+   $savedHigh = Field $committedInterval 'HighCompleteness'
+   if ($null -ne $savedHigh) { $auditUsedHighCompleteness = [string]$savedHigh }
+   if ([long]$committedInterval.Raw -eq 0) { Write-Warning "  Cached empty audit interval: $intervalLabel (not a fresh query)." }
    $pageNum = [int]$committedInterval.Pages
    $rawCount = [int]$committedInterval.Raw
    $sessionId = Str $committedInterval.SessionId
@@ -1915,11 +2529,13 @@ Do not delete Windows credential or token caches as a blanket workaround.
       StartDate=$intervalStart; EndDate=$intervalEnd; RecordType='SharePointFileOperation';
       SessionId=$sessionId; SessionCommand='ReturnLargeSet'; ResultSize=5000; ErrorAction='Stop'
      }
+     if ($AuditHighCompleteness) { $args['HighCompleteness'] = $true }
+     $auditUsedHighCompleteness = [string][bool]$AuditHighCompleteness
      $auditPageTask = ('auditpage:{0}:{1}:{2}' -f $intervalKey,$sessionId,$pageNum)
      $pageLabel = "$intervalLabel page=$pageNum session=$sessionId"
      Set-ScanTask $auditPageTask 'AUDIT_PAGE' $pageLabel 'IN_PROGRESS' '' '' 1
      Scan-Note "AUDIT REQUEST $pageLabel"
-     try { $page = @(Search-UnifiedAuditLog @args) }
+     try { $page = @(Invoke-AuthRpc 'EXO' 'Search-UnifiedAuditLog' $args) }
      catch {
       $retry = Get-AuditRetryInfo $_
       $failureState = if ($retry.Transient) { 'RETRY_PENDING' } else { 'FAILED_PERMANENT' }
@@ -1934,13 +2550,13 @@ Do not delete Windows credential or token caches as a blanket workaround.
      Save-Checkpoint ([pscustomobject]@{Records=$page}) (Join-Path $attemptDir ('Page_{0:D6}.xml' -f $pageNum)) @{key=$auditPageTask;kind='AUDIT_PAGE';label=$pageLabel;state='COMPLETED'}
      Scan-Note "AUDIT PAGE $pageLabel records=$($page.Count)"
      $rawCount += $page.Count
-     Write-Host "    Audit page $pageNum complete: $($page.Count) records; interval total $rawCount"
+     Write-Host "    LIVE PURVIEW page $pageNum returned $($page.Count) records; interval total $rawCount"
      if ($rawCount -ge 50000) { break }
      if ($pageNum -ge 1000) { throw "Audit pagination failed to terminate: $intervalStart" }
     } while ($page.Count -gt 0)
     if ($null -eq $retry) {
      if ($rawCount -lt 50000) {
-      Save-Checkpoint ([pscustomobject]@{Pages=$pageNum;Raw=$rawCount;SessionId=$sessionId}) $donePath @{key=$intervalTaskKey;kind='AUDIT_INTERVAL';label=$intervalLabel;state='COMPLETED'}
+      Save-Checkpoint ([pscustomobject]@{Pages=$pageNum;Raw=$rawCount;SessionId=$sessionId;HighCompleteness=[bool]$AuditHighCompleteness}) $donePath @{key=$intervalTaskKey;kind='AUDIT_INTERVAL';label=$intervalLabel;state='COMPLETED'}
      }
      break
     }
@@ -1970,7 +2586,7 @@ Do not delete Windows credential or token caches as a blanket workaround.
    Set-ScanTask $intervalTaskKey 'AUDIT_INTERVAL' $intervalLabel 'COMPLETED_SPLIT'
    return
   }
-  $counts = @{Raw=0;Kept=0;OtherSites=0;MissingSite=0;BadJson=0;AlreadyPresent=0}
+  $counts = @{Raw=0;Kept=0;OtherSites=0;MissingSite=0;BadJson=0;AlreadyPresent=0;GuidRecovered=0}
   for ($pn=1; $pn -le $pageNum; $pn++) {
    $rawEnvelope = Read-Checkpoint (Join-Path $attemptDir ('Page_{0:D6}.xml' -f $pn))
    Replay-AuditPage $rawEnvelope.Records $counts
@@ -1983,16 +2599,19 @@ Do not delete Windows credential or token caches as a blanket workaround.
   $script:globalAuditAccepted += $keepCount
   $auditWindowStats.Add([pscustomobject]@{
    StartUtc=$intervalStart.ToString('o');EndUtc=$intervalEnd.ToString('o');Raw=$rawCount;
-   Kept=$keepCount;OtherSites=$otherSites;MissingSite=$noSite;BadJson=$badJson;Duplicates=$counts.AlreadyPresent;Pages=$pageNum;
-   Complete='YES'
+   Kept=$keepCount;MatchedBeforeDedup=($keepCount+$counts.AlreadyPresent);GuidRecovered=$counts.GuidRecovered;OtherSites=$otherSites;MissingSite=$noSite;BadJson=$badJson;Duplicates=$counts.AlreadyPresent;Pages=$pageNum;
+   Complete='YES';Source=$auditResultSource;HighCompleteness=$auditUsedHighCompleteness;ResultStatus=if ($rawCount -eq 0) {'ZERO_RAW_UNVERIFIED'} elseif ($keepCount -eq 0) {'NO_NEW_SELECTED_EVENTS'} else {'EVENTS_RETAINED'}
   })
-  Write-Host "  $($intervalStart.ToString('yyyy-MM-dd HH:mm')) .. $($intervalEnd.ToString('yyyy-MM-dd HH:mm')) : $rawCount raw -> $keepCount kept (other sites: $otherSites, missing SiteUrl: $noSite, bad JSON: $badJson, duplicate: $($counts.AlreadyPresent))"
+  Write-Host "  Audit source: $auditResultSource; high completeness: $auditUsedHighCompleteness"
+  Write-Host "  $($intervalStart.ToString('yyyy-MM-dd HH:mm')) .. $($intervalEnd.ToString('yyyy-MM-dd HH:mm')) : $rawCount raw -> $keepCount kept (other sites: $otherSites, missing SiteUrl: $noSite, bad JSON: $badJson, duplicate: $($counts.AlreadyPresent), GUID-recovered: $($counts.GuidRecovered))"
  }
 
  $planStart = $auditStartDate
+ $auditPlan = New-Object 'System.Collections.Generic.List[object]'
  while ($planStart -lt $auditEndDate) {
   $planEnd = $planStart.AddDays($chunkDays)
   if ($planEnd -gt $auditEndDate) { $planEnd = $auditEndDate }
+  $auditPlan.Add([pscustomobject]@{Start=$planStart;End=$planEnd})
   $planKey = CacheKey ($planStart.ToString('o') + '|' + $planEnd.ToString('o'))
   $planDir = Join-Path $script:scanDir ('audit_' + $planKey)
   if (-not (Test-Checkpoint (Join-Path $planDir 'Complete.xml')) -and -not (Test-Checkpoint (Join-Path $planDir 'Split.xml'))) {
@@ -2001,22 +2620,42 @@ Do not delete Windows credential or token caches as a blanket workaround.
   }
   $planStart = $planEnd
  }
- while ($currentChunkStart -lt $auditEndDate) {
-  $currentChunkEnd = $currentChunkStart.AddDays($chunkDays)
-  if ($currentChunkEnd -gt $auditEndDate) { $currentChunkEnd = $auditEndDate }
+ # During a diagnostic refresh query the newest interval first. Use exactly the
+ # original partition boundaries so checkpoint keys and split trees remain stable.
+ if ($RefreshAudit) { Write-Host '  Audit refresh order: newest interval first (original UTC boundaries preserved).' }
+ for ($planIndex=0; $planIndex -lt $auditPlan.Count; $planIndex++) {
+  $orderedIndex = if ($RefreshAudit) { $auditPlan.Count-1-$planIndex } else { $planIndex }
+  $currentChunkStart = $auditPlan[$orderedIndex].Start
+  $currentChunkEnd = $auditPlan[$orderedIndex].End
   $chunkNumber++
   Write-Progress -Activity 'Exporting audit logs' -Status "Chunk $chunkNumber/$totalChunks" -PercentComplete ([math]::Floor(100*$chunkNumber/[math]::Max(1,$totalChunks))) -Id 1
   Read-AuditInterval $currentChunkStart $currentChunkEnd 0
   Scan-Note "AUDIT DONE $currentChunkStart .. $currentChunkEnd"
-  $currentChunkStart = $currentChunkEnd
  }
- $auditWindowStats | Export-Csv -LiteralPath (Join-Path $BasePath 'AuditCoverage_AutoExport.csv') -NoTypeInformation -Encoding UTF8
+ $auditWindowStats | Sort-Object StartUtc | Export-Csv -LiteralPath (Join-Path $BasePath 'AuditCoverage_AutoExport.csv') -NoTypeInformation -Encoding UTF8
  Write-Host "  Audit raw=$globalAuditRaw, accepted=$globalAuditAccepted, ignored=$($globalAuditRaw-$globalAuditAccepted)"
+ $recentIntervals = @($auditWindowStats | Where-Object { (UtcDate $_.EndUtc) -gt ([datetimeoffset]$auditEndDate).AddDays(-30) })
+ $liveRaw = [long]0; $checkpointRaw = [long]0; $guidRecoveredRaw = [long]0
+ foreach ($interval in $auditWindowStats) {
+  if ($interval.Source -eq 'CHECKPOINT') { $checkpointRaw += [long]$interval.Raw } else { $liveRaw += [long]$interval.Raw }
+  $guidRecoveredRaw += [long]$interval.GuidRecovered
+ }
+ Write-Host "  Audit source totals: fresh API raw=$liveRaw; checkpoint raw=$checkpointRaw; GUID-recovered matches=$guidRecoveredRaw"
+ $recentRaw = [long]0
+ foreach ($interval in $recentIntervals) { $recentRaw += [long]$interval.Raw }
+ $cachedEmpty = @($auditWindowStats | Where-Object { $_.Raw -eq 0 -and $_.Source -eq 'CHECKPOINT' }).Count
+ $freshEmpty = @($auditWindowStats | Where-Object { $_.Raw -eq 0 -and $_.Source -ne 'CHECKPOINT' }).Count
+ Write-Host "  Audit diagnostics: cached empty intervals=$cachedEmpty; fresh/rechecked empty intervals=$freshEmpty; raw in intervals overlapping last 30 days of scan=$recentRaw"
+ if ($globalAuditRaw -eq 0) {
+  Write-Warning 'ZERO TENANT-WIDE AUDIT RECORDS: selected-site inactivity cannot explain this result. Check Purview search, audit permissions, ingestion and retention. Graph metadata analysis will continue; inactive classifications are provisional.'
+ } elseif ($recentIntervals.Count -gt 0 -and $recentRaw -eq 0) {
+  Write-Warning 'No raw audit records in intervals overlapping the last 30 days of this scan. Verify recent audit retrieval independently.'
+ }
 
  # Completed sessions determine coverage. Saved abandoned/saturated sessions may
  # still contain valid additional events (for example records that aged out while
  # the scan was interrupted). Recover the union by stable audit ID, not by adding totals.
- $recoveryCounts = @{Raw=0;Kept=0;OtherSites=0;MissingSite=0;BadJson=0;AlreadyPresent=0}
+ $recoveryCounts = @{Raw=0;Kept=0;OtherSites=0;MissingSite=0;BadJson=0;AlreadyPresent=0;GuidRecovered=0}
  $recoveryPages = 0
  $auditCheckpointKeys = Db-Call @{op='list';prefix='audit_'}
  foreach ($savedKey in $auditCheckpointKeys.keys) {
@@ -2046,9 +2685,10 @@ Do not delete Windows credential or token caches as a blanket workaround.
   if ($priorRows.Count -eq 0) { break }
   $historyCursor = [long]$historyPage.after
   $selectedPrior = @(foreach ($h in $priorRows) {
-   if (-not $hasSelectedSites -or (Matches-SelectedSite $h.site_url)) {
-    if ($h.site_guid -and $h.site_guid -ne $zeroGuid -and -not $siteUrlToGuid.ContainsKey([string]$h.site_url)) { $siteUrlToGuid[[string]$h.site_url] = [string]$h.site_guid }
-    $h
+   $priorScope = Resolve-AuditSiteScope $h.site_url '' $h.site_guid $auditSiteGuidToUrl $hasSelectedSites
+   if ($priorScope.Status -eq 'MATCHED') {
+    if ($priorScope.SiteGuid -and -not $siteUrlToGuid.ContainsKey($priorScope.SiteUrl)) { $siteUrlToGuid[$priorScope.SiteUrl] = $priorScope.SiteGuid }
+    [pscustomobject]@{row=$h.row;site_url=$priorScope.SiteUrl;site_guid=$priorScope.SiteGuid;utc=$h.utc}
    }
   })
   if ($selectedPrior.Count -gt 0) {
@@ -2123,9 +2763,7 @@ Do not delete Windows credential or token caches as a blanket workaround.
 
  # --- 5: Disconnect ---
  Write-Host '--- Disconnecting from M365 ---'
- try { Disconnect-MgGraph -ErrorAction SilentlyContinue } catch { }
- try { Disconnect-SPOService -ErrorAction SilentlyContinue } catch { }
- try { Disconnect-ExchangeOnline -Confirm:$false -ErrorAction SilentlyContinue } catch { }
+ Stop-AuthWorkers
  Write-Host '  Disconnected OK'
 
  # For an online run, only consume current run's exports (no stale matching files).
@@ -2439,7 +3077,7 @@ while ($true) {
  $time = UtcDate $r.CreationDate
  if ($null -eq $time) { $badAudit++; continue }
 
- $sg = (JsonProp $d 'Site').ToLowerInvariant()
+ $sg = Normalize-AuditSiteGuid (JsonProp $d 'Site')
  $obj = UrlKey (JsonProp $d 'ObjectId')
  $sourceSite = UrlKey (JsonProp $d 'SiteUrl')
  if (-not $sourceSite -and $obj -match '^(https?://[^/]+/(?:sites|teams)/[^/]+)') { $sourceSite = $Matches[1] }
@@ -2553,6 +3191,7 @@ if (-not $auditWindowClamped -and -not $historyWindowClamped -and $confirmedStar
 }
 if ($Online -and $recoveredAuditRows -gt 0) { $coverageConfirmed = $false; $coverageReason = 'RECOVERED_EVIDENCE_COVERAGE_UNVERIFIED' }
 if ($Online -and ($localHistoryRows -gt 0 -or $UseLocalAuditHistory)) { $coverageConfirmed = $false; $coverageReason = 'LOCAL_HISTORY_COVERAGE_UNVERIFIED' }
+if ($Online -and $globalAuditRaw -eq 0) { $coverageConfirmed = $false; $coverageReason = 'ZERO_TENANT_RAW_AUDIT_UNVERIFIED' }
 Write-Host "Audit coverage: $coverageReason"
 if ($badAudit -gt 0) { Write-Warning "$badAudit unreadable audit JSON/date rows skipped." }
 Write-Host "Audit events parsed: $auditTotal (in window: $eventsInWindow, before: $auditBeforeWindow)"
@@ -2595,7 +3234,7 @@ if ($Online) {
   $inputFile = Join-Path $BasePath $name
   if (Test-Path -LiteralPath $inputFile) { $name + ':' + (Get-FileHash -LiteralPath $inputFile -Algorithm SHA256).Hash } else { $name + ':MISSING' }
  })
- $analysisKey = CacheKey (($inputHashes -join '|') + '|' + $signature + '|' + $start.ToString('o') + '|' + $end.ToString('o') + '|' + $historyStart.ToString('o') + '|' + $coverageReason + '|' + [string]$coverageConfirmed)
+ $analysisKey = CacheKey (('audit-scope-v431d|' + ($inputHashes -join '|')) + '|' + $signature + '|' + $start.ToString('o') + '|' + $end.ToString('o') + '|' + $historyStart.ToString('o') + '|' + $coverageReason + '|' + [string]$coverageConfirmed)
  $classificationDir = Join-Path $script:scanDir ('classified_' + $analysisKey)
  Scan-Note "ANALYSIS START checkpoint=$classificationDir (verified input fingerprint; file plan=eDiscovery_ItemsReport_AutoExport.csv)"
 }
@@ -3128,6 +3767,46 @@ $fileCols = @('Tier','ActivityStatus','InventoryStatus','EvidenceStatus','SiteUr
 CsvWrite $allFileRows (Join-Path $outputPath '01_All_Files_Classified.csv') $fileCols
 CsvWrite @($allFileRows | Where-Object { $_.NoAuditHistory -eq 'YES' }) (Join-Path $outputPath '16_Unverified_Files.csv') $fileCols
 CsvWrite @($allFileRows | Where-Object { $_.ActivityEvidenceSource -eq 'Graph metadata only' -and $_.NoMatchedPurviewHistory -eq 'YES' }) (Join-Path $outputPath '17_Graph_Active_No_Purview_History.csv') $fileCols
+# Independent per-site evidence counts. Modification date alone does not establish a human actor.
+$evidenceBySite = @{}
+foreach ($sr in $siteRows) {
+ $evidenceBySite[[string]$sr.SiteGuid] = [ordered]@{SiteUrl=$sr.SiteUrl;SiteGuid=$sr.SiteGuid;TotalFiles=0;PurviewOnlyFiles=0;GraphOnlyFiles=0;BothFiles=0;NoPositiveHumanEvidenceFiles=0;RecentModifiedFiles=0;RecentUnknownModifierFiles=0;RecentServiceModifierFiles=0;MissingModifiedDateFiles=0;LatestModifiedUtc=''}
+}
+foreach ($fr in $allFileRows) {
+ $sg = [string]$fr.SiteGuid
+ if (-not $evidenceBySite.ContainsKey($sg)) {
+  $evidenceBySite[$sg] = [ordered]@{SiteUrl=$fr.SiteUrl;SiteGuid=$sg;TotalFiles=0;PurviewOnlyFiles=0;GraphOnlyFiles=0;BothFiles=0;NoPositiveHumanEvidenceFiles=0;RecentModifiedFiles=0;RecentUnknownModifierFiles=0;RecentServiceModifierFiles=0;MissingModifiedDateFiles=0;LatestModifiedUtc=''}
+ }
+ $es = $evidenceBySite[$sg]
+ $es.TotalFiles++
+ switch ([string]$fr.ActivityEvidenceSource) {
+  'Purview only' { $es.PurviewOnlyFiles++ }
+  'Graph metadata only' { $es.GraphOnlyFiles++ }
+  'Purview + Graph' { $es.BothFiles++ }
+  default { $es.NoPositiveHumanEvidenceFiles++ }
+ }
+ $mt = UtcDate $fr.LastModifiedUtc
+ if ($null -eq $mt) { $es.MissingModifiedDateFiles++ }
+ else {
+  $latest = UtcDate $es.LatestModifiedUtc
+  if ($null -eq $latest -or $mt -gt $latest) { $es.LatestModifiedUtc = $mt.ToString('o') }
+  if ($mt -ge $start -and $mt -lt $end) {
+   $es.RecentModifiedFiles++
+   if ($fr.GraphMetadataStatus -eq 'UNKNOWN_MODIFIER') { $es.RecentUnknownModifierFiles++ }
+   elseif ($fr.GraphMetadataStatus -eq 'SERVICE_MODIFIER') { $es.RecentServiceModifierFiles++ }
+  }
+ }
+}
+$evidenceRows = @(foreach ($sg in ($evidenceBySite.Keys | Sort-Object)) {
+ $es = $evidenceBySite[$sg]
+ if ($es.TotalFiles -ne ($es.PurviewOnlyFiles+$es.GraphOnlyFiles+$es.BothFiles+$es.NoPositiveHumanEvidenceFiles)) { throw 'Site activity evidence reconciliation failed.' }
+ Write-Host "Site $($es.SiteUrl) - Purview only: $($es.PurviewOnlyFiles); Graph only: $($es.GraphOnlyFiles); both: $($es.BothFiles); no positive evidence: $($es.NoPositiveHumanEvidenceFiles)"
+ Write-Host "  Metadata: recently modified=$($es.RecentModifiedFiles); recent unknown modifier=$($es.RecentUnknownModifierFiles); recent service modifier=$($es.RecentServiceModifierFiles); latest modification=$($es.LatestModifiedUtc)"
+ [pscustomobject]$es
+})
+CsvWrite $evidenceRows (Join-Path $outputPath '19_Activity_Evidence_BySite.csv') @('SiteUrl','SiteGuid','TotalFiles','PurviewOnlyFiles','GraphOnlyFiles','BothFiles','NoPositiveHumanEvidenceFiles','RecentModifiedFiles','RecentUnknownModifierFiles','RecentServiceModifierFiles','MissingModifiedDateFiles','LatestModifiedUtc')
+if ($Online) { Copy-Item -LiteralPath (Join-Path $BasePath 'AuditCoverage_AutoExport.csv') -Destination (Join-Path $outputPath 'AuditCoverage_AutoExport.csv') -Force }
+
 CsvWrite $inventoryExclusions (Join-Path $outputPath '12_Inventory_Excluded.csv') @('FileURL','FileName','InventoryStatus','Reason')
 CsvWrite $inactiveRows (Join-Path $outputPath '02_Inactive_No_Activity.csv') $fileCols
 CsvWrite $autoGenRows (Join-Path $outputPath '03_AutoGenerated_Dead.csv') $fileCols
@@ -3195,6 +3874,7 @@ $summary = [pscustomobject]@{
  SitesAnalyzed           = $allSiteIds.Count
  eDiscoveryItems         = $invTotal
  AuditEventsTotal        = $auditTotal
+ TenantRawAuditEvents    = if ($Online) { $globalAuditRaw } else { 'UNKNOWN' }
  RecoveredAuditRows      = if ($Online) { $recoveredAuditRows } else { 0 }
  LocalHistoryRowsMerged  = if ($Online) { $localHistoryRows } else { 0 }
  LocalHistoryExtendedAnalysis = [bool]($Online -and $UseLocalAuditHistory)
@@ -3733,6 +4413,7 @@ if ($Online) {
  if ($Online -and $null -ne $script:dbProcess) { try { Scan-Note ('RUN INTERRUPTED: ' + $_.Exception.Message) } catch { } }
  throw
 } finally {
+ Stop-AuthWorkers
  if ($null -ne $script:dbProcess) {
   try { $null = Db-Call @{op='close'} } catch { Write-Warning ('SQLite close/checkpoint: ' + $_.Exception.Message) }
   $script:dbProcess.Dispose()

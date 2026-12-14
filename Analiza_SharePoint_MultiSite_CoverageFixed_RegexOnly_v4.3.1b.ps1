@@ -160,7 +160,7 @@ param(
  [Parameter(DontShow=$true)][string]$InternalAuthWorkerDir = '',
 
  [string]$BasePath = $PSScriptRoot,
- [ValidateRange(1,3650)][int]$AuditDays = 90,
+ [ValidateRange(1,3650)][int]$AuditDays = 730,
  [string]$CreatedRange = '',
  [string]$ReferenceEndUtc = '',
  [string]$InventoryPattern = 'eDiscovery_ItemsReport_*.csv',

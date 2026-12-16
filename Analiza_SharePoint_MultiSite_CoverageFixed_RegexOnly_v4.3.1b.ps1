@@ -3,11 +3,23 @@
 .SYNOPSIS
   SharePoint multi-site inactivity audit: live M365 export OR offline CSV => graduated classification XLSX workbooks.
 .DESCRIPTION
-  v4.3.2 (isolated authentication + native SQLite): -Online enumerates accessible SharePoint
+  v4.3.3 (resumable audit processing + isolated authentication + native SQLite): -Online enumerates accessible SharePoint
   document libraries recursively through Microsoft Graph (including classic
   subsites) and collects Purview audit evidence separately. Classifies actors using service-account regex patterns only.
 
   Can also run OFFLINE on pre-exported CSVs (omit -Online).
+
+  RESUME:
+   - Use the same -Online command, original -BasePath, scope and account.
+   - Leave out -NewScan and -RefreshAudit for a normal resume.
+   - v4.3.2 raw pages are upgraded locally once. Each processed page commits
+     its events, deduplication counts and cursor together in SQLite.
+   - Incomplete remote sessions restart only their interval. Completed searches
+     without a processing receipt are normalized locally from saved pages.
+   - AUDIT PROGRESS counts leaf intervals. Splitting a busy range increases the total.
+   - Audit_AutoExport.csv is published from SQLite after row reconciliation.
+   - The analysis event index resumes in batches of 500 input records.
+   - Do not mix script versions in the same checkpoint folder after upgrading.
 
   KEY FEATURES:
    - Isolates Exchange Online, Graph, SPO and optional Purview compliance in separate processes
@@ -98,7 +110,7 @@
   Maximum local exponential backoff (default 300); server Retry-After can exceed it.
   Native SQLite is embedded via Windows winsqlite3.dll; no external worker is required.
 .PARAMETER TestNativeSqlite
-  Runs local database tests only, without Microsoft 365 authentication or module installation.
+  Tests SQLite, resume, rollback, deduplication, CSV publication and history in a temporary directory. No sign-in or module installation.
 .PARAMETER UseLocalAuditHistory
   Allow analysis of the requested historical window using saved, tenant-scoped events
   beyond the remote retention ceiling. Remote API queries remain clamped.
@@ -106,7 +118,7 @@
 .PARAMETER SkipExcel
   Generate CSV reports only (including matched event details) to reduce peak RAM.
 .PARAMETER RecheckEmptyAuditIntervals
-  Requery previously completed zero-raw audit intervals using fresh sessions.
+  Requery previously completed zero-raw intervals once per recheck, including after a restart.
   Preserve successful Graph inventory and nonempty audit checkpoints, including on a completed run.
 .PARAMETER RefreshAudit
   Start an audit-only refresh of the current run, preserving inventory, its fixed reference date,
@@ -826,7 +838,7 @@ function Test-AuthIsolationSuite {
 
 $culture = [System.Globalization.CultureInfo]::InvariantCulture
 $zeroGuid = '00000000-0000-0000-0000-000000000000'
-$scriptVersion = '4.3.2-NativeSQLite-IsolatedAuth-RegexOnly'
+$scriptVersion = '4.3.3-ResumableAudit-NativeSQLite-IsolatedAuth-RegexOnly'
 $requestedAuditDays = $AuditDays
 $effectiveAuditDays = $AuditDays
 $retentionDays = 0
@@ -1165,6 +1177,27 @@ CREATE TABLE IF NOT EXISTS runs(
         CREATE TABLE IF NOT EXISTS run_audit(
           seq INTEGER PRIMARY KEY, run_id TEXT NOT NULL REFERENCES runs(run_id),
           record_key TEXT NOT NULL, payload TEXT NOT NULL, UNIQUE(run_id,record_key));
+        -- v4.3.3 adds a per-run projection. Original Graph, raw audit and history tables stay intact.
+        CREATE INDEX IF NOT EXISTS run_audit_seq433 ON run_audit(run_id,seq);
+        CREATE TABLE IF NOT EXISTS audit_state433(
+          run_id TEXT PRIMARY KEY REFERENCES runs(run_id), context_key TEXT NOT NULL,
+          generation TEXT NOT NULL, primary_end INTEGER NOT NULL DEFAULT -1,
+          rechecking INTEGER NOT NULL DEFAULT 0);
+        CREATE TABLE IF NOT EXISTS audit_work433(
+          run_id TEXT NOT NULL REFERENCES audit_state433(run_id) ON DELETE CASCADE,
+          part TEXT NOT NULL, unit TEXT NOT NULL, source_id TEXT NOT NULL,
+          cursor INTEGER NOT NULL, kept INTEGER NOT NULL, totals TEXT NOT NULL, done INTEGER NOT NULL,
+          PRIMARY KEY(run_id,part,unit));
+        CREATE TABLE IF NOT EXISTS audit_sites433(
+          run_id TEXT NOT NULL REFERENCES audit_state433(run_id) ON DELETE CASCADE,
+          site_url TEXT NOT NULL, site_guid TEXT NOT NULL, tail INTEGER NOT NULL,
+          PRIMARY KEY(run_id,site_url));
+        CREATE TABLE IF NOT EXISTS audit_recheck433(
+          run_id TEXT NOT NULL REFERENCES audit_state433(run_id) ON DELETE CASCADE,
+          unit TEXT NOT NULL, PRIMARY KEY(run_id,unit));
+        CREATE TABLE IF NOT EXISTS parse_aux433(
+          run_id TEXT NOT NULL REFERENCES runs(run_id), kind TEXT NOT NULL,
+          item TEXT NOT NULL, payload TEXT NOT NULL, PRIMARY KEY(run_id,kind,item));
 PRAGMA user_version=1;
 '@)
   $state=Db-Call @{op='start';new_scan=[bool]$NewScan}
@@ -1232,7 +1265,7 @@ function Db-Dispatch([hashtable]$request) {
  }
  'exists' {return @{exists=($null -ne (Db-Scalar 'SELECT 1 FROM checkpoints WHERE run_id=? AND key=?' @($run,$r.key)))}}
  'get' {$row=Db-Q 'SELECT payload FROM checkpoints WHERE run_id=? AND key=?' @($run,$r.key);if($row.Length -eq 0){throw "Missing checkpoint: $($r.key)"};return @{payload=[SPAuditNative431]::Decode($row[0].payload)}}
- 'put' {Db-Put $r.key $r.payload;if($r.ContainsKey('task') -and $r.task.Count -gt 0){Db-Task $r.task};if($r.key -eq 'RunComplete.xml'){$null=Db-Q "UPDATE runs SET status='COMPLETED' WHERE run_id=?" @($run)};return @{}}
+ 'put' {Db-Put $r.key $r.payload;if($r.ContainsKey('task') -and $r.task.Count -gt 0){Db-Task $r.task};if($r.key -eq 'RunComplete.xml'){$null=Db-Q 'UPDATE audit_state433 SET rechecking=0 WHERE run_id=?' @($run);$null=Db-Q "UPDATE runs SET status='COMPLETED' WHERE run_id=?" @($run)};return @{}}
  'put_many' {$notes=@(foreach($row in $r.rows){Db-Put $row.key $row.payload;if($row['note']){Db-Journal $row['note']}});return @{count=$r.rows.Count;notes=$notes}}
  'note' {return @{notes=@(Db-Journal $r.message)}}
  'task' {Db-Task $r.task;return @{}}
@@ -1253,6 +1286,8 @@ function Db-Dispatch([hashtable]$request) {
   $null=Db-Q "UPDATE checkpoints SET key=?||key WHERE run_id=? AND (key GLOB 'audit_*/Complete.xml' OR key='RunComplete.xml')" @($archivePrefix,$run)
   $null=Db-Q "UPDATE request_queue SET state='RETRY_PENDING',updated_utc=? WHERE run_id=? AND kind='AUDIT_INTERVAL' AND state='COMPLETED'" @((Db-Now),$run)
   $null=Db-Q "UPDATE runs SET status='IN_PROGRESS' WHERE run_id=?" @($run)
+  # The refresh marker, raw completion invalidation and processed-state reset are atomic.
+  $null=Db-Q 'DELETE FROM audit_state433 WHERE run_id=?' @($run)
   Db-Put $marker ([System.Management.Automation.PSSerializer]::Serialize([pscustomobject]@{StartedUtc=(Db-Now);ArchivedIntervals=$n},10))
   return @{started=$true;intervals=$n;notes=@(Db-Journal "AUDIT REFRESH archived $n completion markers; preserved all raw pages and inventory")}
  }
@@ -1268,7 +1303,105 @@ function Db-Dispatch([hashtable]$request) {
  'delta_page_latest' {$rows=Db-Q 'SELECT ordinal FROM delta_latest WHERE run_id=? AND library_key=? AND ordinal>? AND ordinal<=? ORDER BY ordinal' @($run,$r['library_key'],[long]$r.start,[long]$r.end);return @{ordinals=@(foreach($row in $rows){$row.ordinal})}}
  'owners_reset' {$null=Db-Q 'DELETE FROM event_owners WHERE run_id=?' @($run);return @{}}
  'owner_check' {$conflicts=@(foreach($id in $r.records){$key=([string]$id).ToLowerInvariant();$old=Db-Scalar 'SELECT file_url FROM event_owners WHERE run_id=? AND record_key=?' @($run,$key);if($null -ne $old -and $old -ne $r.file_url){$id};$null=Db-Q 'INSERT INTO event_owners(run_id,record_key,file_url) VALUES (?,?,?) ON CONFLICT(run_id,record_key) DO UPDATE SET file_url=excluded.file_url' @($run,$key,$r.file_url)});return @{conflicts=$conflicts}}
- 'audit_reset' {$null=Db-Q 'DELETE FROM run_audit WHERE run_id=?' @($run);return @{}}
+ 'audit_begin433' {
+  if (-not $tenant) { throw 'Bind the authenticated tenant before starting audit processing.' }
+  $profile=Db-Q 'SELECT * FROM audit_state433 WHERE run_id=?' @($run)
+  $legacy=$false
+  if ($profile.Length -eq 0) {
+   # Only pre-4.3.3 projections and explicitly refreshed runs pass here. Old kept
+   # rows have no reliable page/interval ownership. Raw pages & history are retained.
+   $legacy=$null -ne (Db-Scalar "SELECT 1 FROM checkpoints WHERE run_id=? AND key GLOB 'audit_*/Complete.xml' LIMIT 1" @($run))
+   $null=Db-Q 'DELETE FROM run_audit WHERE run_id=?' @($run)
+   $null=Db-Q 'INSERT INTO audit_state433(run_id,context_key,generation) VALUES (?,?,?)' @($run,$r.context,[guid]::NewGuid().ToString('N'))
+  } elseif ($profile[0].context_key -cne $r.context) {
+   throw 'Saved Phase 2 scope differs from the active run. Restore the original inventory and options. No audit pages have been reset.'
+  }
+  $state=(Db-Q 'SELECT * FROM audit_state433 WHERE run_id=?' @($run))[0]
+  $kept=[long](Db-Scalar 'SELECT COALESCE(SUM(kept),0) FROM audit_work433 WHERE run_id=?' @($run))
+  if ($kept -ne [long](Db-Scalar 'SELECT COUNT(*) FROM run_audit WHERE run_id=?' @($run))) {
+   throw 'Saved Phase 2 record counts differ from the database. Preserve the checkpoint folder. Refusing to report incomplete results.'
+  }
+  return @{legacy=$legacy;generation=$state.generation;rechecking=[bool]$state.rechecking;kept=$kept}
+ }
+ 'audit_recheck433' {
+  # Only empty completed intervals may be reopened. Any recovery/history rows
+  # must be merged after the new primary results, never counted twice.
+  $state=(Db-Q 'SELECT * FROM audit_state433 WHERE run_id=?' @($run))[0]
+  if ($state.rechecking) { return @{generation=$state.generation} }
+  $generation=$state.generation
+  $null=Db-Q 'DELETE FROM audit_recheck433 WHERE run_id=?' @($run)
+  if ($r.units.Count -gt 0) {
+   $generation=[guid]::NewGuid().ToString('N')
+   if ($state.primary_end -ge 0) {
+    $null=Db-Q 'DELETE FROM run_audit WHERE run_id=? AND seq>?' @($run,$state.primary_end)
+    $null=Db-Q "DELETE FROM audit_work433 WHERE run_id=? AND part<>'interval'" @($run)
+    $null=Db-Q 'DELETE FROM audit_sites433 WHERE run_id=? AND tail=1' @($run)
+   }
+   foreach ($unit in $r.units) {
+    $key='audit_'+$unit+'/Complete.xml'
+    $saved=Db-Dispatch @{op='get';key=$key}
+    $meta=[System.Management.Automation.PSSerializer]::Deserialize([string]$saved.payload)
+    if ([long]$meta.Raw -ne 0) { throw 'A nonempty interval was selected for an empty-only recheck.' }
+    $null=Db-Dispatch @{op='invalidate';keys=@($key)}
+    $null=Db-Q "DELETE FROM audit_work433 WHERE run_id=? AND part='interval' AND unit=?" @($run,$unit)
+    $null=Db-Q 'INSERT INTO audit_recheck433(run_id,unit) VALUES (?,?)' @($run,$unit)
+   }
+   $null=Db-Q 'UPDATE audit_state433 SET generation=?,primary_end=-1 WHERE run_id=?' @($generation,$run)
+  }
+  $null=Db-Q 'UPDATE audit_state433 SET rechecking=1 WHERE run_id=?' @($run)
+  return @{generation=$generation;notes=@(Db-Journal "AUDIT RECHECK queued $($r.units.Count) empty intervals")}
+ }
+ 'audit_tail433' {
+  $last=[long](Db-Scalar 'SELECT primary_end FROM audit_state433 WHERE run_id=?' @($run))
+  if ($last -lt 0) {
+   $last=[long](Db-Scalar 'SELECT COALESCE(MAX(seq),0) FROM run_audit WHERE run_id=?' @($run))
+   $null=Db-Q 'UPDATE audit_state433 SET primary_end=? WHERE run_id=?' @($last,$run)
+  }
+  if ([long](Db-Scalar 'SELECT COUNT(*) FROM run_audit WHERE run_id=? AND seq<=?' @($run,$last)) -ne $r.kept) {
+   throw 'Completed audit interval counts differ from the primary event set.'
+  }
+  return @{}
+ }
+ 'audit_commit433' {
+  # The accepted rows, cumulative counts, site aliases and cursor either all
+  # commit or all roll back in the surrounding Db-Call transaction.
+  $old=Db-Q 'SELECT source_id,cursor,done FROM audit_work433 WHERE run_id=? AND part=? AND unit=?' @($run,$r.part,$r.unit)
+  $tail=[int]($r.part -ne 'interval')
+  $sealed=[long](Db-Scalar 'SELECT primary_end FROM audit_state433 WHERE run_id=?' @($run)) -ge 0
+  if ($sealed -ne [bool]$tail) { throw 'Audit phase changed. Cannot append out of order.' }
+  if ($old.Length -gt 0) {
+   if ($old[0].done -or $old[0].source_id -cne $r.source -or $old[0].cursor -ne $r.before) { throw 'Stale or repeated audit page commit.' }
+  } elseif ($r.before -ne 0) { throw 'Missing previous audit page receipt.' }
+  if ($r.after -lt $r.before -or ($r.after -eq $r.before -and -not ($r.part -eq 'history' -and $r.done))) { throw 'Invalid audit cursor.' }
+  $saved=Db-Dispatch @{op='audit_add';rows=$r.rows}
+  $tot=$r.totals
+  $tot.Kept += $saved.rows.Count
+  $tot.AlreadyPresent += ($r.rows.Count - $saved.rows.Count)
+  if ($tot.Raw -ne ($tot.Kept+$tot.AlreadyPresent+$tot.BadJson+$tot.MissingSite+$tot.OtherSites)) { throw 'Audit page reconciliation failed.' }
+  if ($r.done -and $r.part -eq 'interval' -and $tot.Raw -ne $r.expected) { throw 'Audit checkpoint row count mismatch.' }
+  foreach ($site in $r.sites.Keys) {
+   $null=Db-Q 'INSERT OR IGNORE INTO audit_sites433(run_id,site_url,site_guid,tail) VALUES (?,?,?,?)' @($run,$site,$r.sites[$site],$tail)
+  }
+  $null=Db-Q 'INSERT OR REPLACE INTO audit_work433(run_id,part,unit,source_id,cursor,kept,totals,done) VALUES (?,?,?,?,?,?,?,?)' @($run,$r.part,$r.unit,$r.source,[long]$r.after,[long]$tot.Kept,(Db-Json $tot),[int]$r.done)
+  return @{}
+ }
+ 'parse_reset433' {
+  $null=Db-Dispatch @{op='event_reset'}
+  $null=Db-Q 'DELETE FROM parse_aux433 WHERE run_id=?' @($run)
+  $null=Db-Q "DELETE FROM checkpoints WHERE run_id=? AND key='AuditIndex_v433.xml'" @($run)
+  return @{}
+ }
+ 'parse_commit433' {
+  $null=Db-Dispatch @{op='event_add';rows=$r.rows}
+  foreach ($a in $r.actors.Keys) {
+   $null=Db-Q "INSERT OR REPLACE INTO parse_aux433(run_id,kind,item,payload) VALUES (?,'actor',?,?)" @($run,$a,(Db-Json $r.actors[$a]))
+  }
+  if ($r.folders.Count -gt 0) {
+   $null=Db-Q "INSERT INTO parse_aux433(run_id,kind,item,payload) VALUES (?,'folders',?,?)" @($run,[string]$r.cursor,(Db-Json $r.folders))
+  }
+  Db-Put 'AuditIndex_v433.xml' $r.payload
+  return @{}
+ }
  'audit_add' {if(-not $tenant){throw 'Tenant not bound before audit insertion'};$accepted=@(foreach($e in $r.rows){$key=([string]$e.row.RecordId).ToLowerInvariant();if(-not $key){throw 'Missing audit record identifier'};$payload=Db-Json $e.row;$null=Db-Q 'INSERT INTO audit_history(tenant_id,record_key,site_url,site_guid,utc,payload,first_run) VALUES (?,?,?,?,?,?,?) ON CONFLICT(tenant_id,record_key) DO NOTHING' @($tenant,$key,$e.site_url,$e.site_guid,$e.utc,$payload,$run);$null=Db-Q 'INSERT INTO run_audit(run_id,record_key,payload) VALUES (?,?,?) ON CONFLICT(run_id,record_key) DO NOTHING' @($run,$key,$payload);if($script:dbProcess.Changes() -gt 0){[pscustomobject]$e.row}});return @{rows=$accepted}}
  'audit_count' {return @{count=(Db-Scalar 'SELECT COUNT(*) FROM run_audit WHERE run_id=?' @($run))}}
  'audit_page' {$rows=Db-Q 'SELECT seq,payload FROM run_audit WHERE run_id=? AND seq>? ORDER BY seq LIMIT ?' @($run,[long]$r.after,[int]$r['limit']);$after=$r.after;$data=@(foreach($row in $rows){$after=$row.seq;Db-Parse $row.payload});return @{rows=$data;after=$after}}
@@ -1325,12 +1458,6 @@ function Save-FileCheckpoint([object]$data,[string]$path,[string]$note) {
 function Scan-Note([string]$message) {
  if ($Online) { $null = Db-Call @{op='note';message=$message} }
 }
-function Flush-EventIndex {
- if ($Online -and $script:eventBatch.Count -gt 0) {
-  $null = Db-Call @{op='event_add';rows=@($script:eventBatch.ToArray())}
-  $script:eventBatch.Clear()
- }
-}
 function Add-EventLookup([object]$event,[string]$idKey,[string]$url,[string]$dest) {
  if (-not $Online) {
   if ($idKey) { IndexAdd $byId $idKey $event }
@@ -1350,7 +1477,7 @@ function Add-EventLookup([object]$event,[string]$idKey,[string]$url,[string]$des
   $payload[$property.Name] = if ($property.Name -eq 'Time') { $event.Time.ToString('o') } else { $property.Value }
  }
  $script:eventBatch.Add(@{event_key=$ek.ToLowerInvariant();event=$payload;keys=@($keys.ToArray())})
- if ($script:eventBatch.Count -ge 256) { Flush-EventIndex }
+ # The enclosing analysis batch commits the index and its progress atomically.
 }
 function Get-FileEventMatches([string]$idKey,[string]$url) {
  if ($Online) {
@@ -1391,6 +1518,101 @@ function Append-StagedCsv([object]$rows,[string]$path) {
 }
 function Publish-StagedCsv([string]$source,[string]$destination) {
  if ([IO.File]::Exists($destination)) { [IO.File]::Replace($source,$destination,[NullString]::Value) } else { [IO.File]::Move($source,$destination) }
+}
+
+# Audit retrieval uses raw checkpoints. A second, independent cursor tracks which
+# pages were actually filtered and added to run_audit. Never infer one from the other.
+function New-AuditTotals {
+ return @{Raw=[long]0;Kept=[long]0;AlreadyPresent=[long]0;MissingSite=[long]0;BadJson=[long]0;OtherSites=[long]0;GuidRecovered=[long]0}
+}
+function Get-AuditWork([string]$part,[string]$unit,[string]$source) {
+ $tot=New-AuditTotals
+ $row=Db-Q 'SELECT source_id,cursor,kept,totals,done FROM audit_work433 WHERE run_id=? AND part=? AND unit=?' @($script:dbProcess.Run,$part,$unit)
+ $cursor=[long]0; $done=$false
+ if ($row.Length) {
+  $s=$row[0]
+  if ($s.source_id -cne $source) { throw "Audit source changed for $part $unit. Preserving the checkpoint." }
+  $stored=Db-Parse $s.totals
+  foreach ($name in @($tot.Keys)) { $tot[$name]=[long]$stored.$name }
+  if ($tot.Kept -ne $s.kept -or $tot.Raw -ne ($tot.Kept+$tot.AlreadyPresent+$tot.BadJson+$tot.MissingSite+$tot.OtherSites)) {
+   throw "Invalid saved audit counts for $part $unit."
+  }
+  $cursor=[long]$s.cursor; $done=[bool]$s.done
+ }
+ return @{Part=$part;Unit=$unit;Source=$source;Cursor=$cursor;Done=$done;Totals=$tot}
+}
+function Write-AuditWork([hashtable]$work,[object[]]$rows,[hashtable]$sites,[long]$after,[bool]$done,[long]$expected=-1) {
+ $null=Db-Call @{op='audit_commit433';part=$work.Part;unit=$work.Unit;source=$work.Source;before=$work.Cursor;after=$after;done=$done;totals=$work.Totals;rows=$rows;sites=$sites;expected=$expected}
+ $work.Cursor=$after
+ $work.Done=$done
+}
+function Export-AuditFromDb([string]$stage,[string]$destination,[long]$expected,[string]$generation) {
+ $receipt=Join-Path $script:scanDir 'AuditCsv_v433.xml'
+ if ((Test-Checkpoint $receipt) -and [IO.File]::Exists($destination)) {
+  $old=Read-Checkpoint $receipt
+  if ($old.Generation -ceq $generation -and $old.Count -eq $expected -and (Get-FileHash -LiteralPath $destination -Algorithm SHA256).Hash -ceq $old.Hash) {
+   Write-Host "  Audit CSV verified and reused ($expected rows)."
+   return [string]$old.Hash
+  }
+ }
+ Write-Host "  Writing $expected unique audit rows from SQLite to the final CSV..."
+ Init-StagedCsv $stage @('RecordId','CreationDate','Operation','UserId','AuditData')
+ $cursor=[long]0; $written=[long]0
+ while ($written -lt $expected) {
+  $reply=Db-Call @{op='audit_page';after=$cursor;limit=500}
+  if ($reply.rows.Count -eq 0 -or $reply.after -le $cursor) { throw 'Audit CSV export stopped before the expected row count.' }
+  Append-StagedCsv $reply.rows $stage
+  $written += $reply.rows.Count; $cursor=[long]$reply.after
+  Write-Progress -Activity 'Writing audit CSV from SQLite' -Status "$written / $expected" -PercentComplete ([math]::Min(100,[math]::Floor(100.0*$written/$expected))) -Id 8
+ }
+ Write-Progress -Activity 'Writing audit CSV from SQLite' -Completed -Id 8
+ if ($written -ne $expected -or (Import-Csv -LiteralPath $stage -Encoding UTF8 | Measure-Object).Count -ne $expected) {
+  throw 'Staged audit CSV failed row reconciliation. The previous CSV has been preserved.'
+ }
+ $digest=(Get-FileHash -LiteralPath $stage -Algorithm SHA256).Hash
+ Publish-StagedCsv $stage $destination
+ Save-Checkpoint ([pscustomobject]@{Generation=$generation;Count=$expected;Hash=$digest}) $receipt
+ return $digest
+}
+
+function Test-AuditResume433 {
+ # The caller owns an isolated temporary database. No real scan is opened here.
+ $NewScan=$false
+ $null=Db-Call @{op='start';new_scan=$true}
+ $null=Db-Call @{op='bind';tenant='resume-test';account='test@example.invalid'}
+ $savedRun=$script:dbProcess.Run
+ $st=Db-Call @{op='audit_begin433';context='test-scope'}
+ $state=Get-AuditWork 'interval' 'unit-one' 'session-one'
+ $a=@{row=[ordered]@{RecordId='kept-1';CreationDate='2025-01-01T10:00:00Z';Operation='FileAccessed';UserId='test@example.invalid';AuditData='{}'};site_url='https://test.sharepoint.com';site_guid='test';utc='2025-01-01T10:00:00.0000000Z'}
+ $b=@{row=[ordered]@{RecordId='kept-2';CreationDate='2025-01-02T10:00:00Z';Operation='FileModified';UserId='test@example.invalid';AuditData='{}'};site_url='https://test.sharepoint.com';site_guid='test';utc='2025-01-02T10:00:00.0000000Z'}
+ $state.Totals.Raw=2
+ Write-AuditWork $state @($a,$a) @{'https://test.sharepoint.com'='test'} 1 $false
+ $script:dbProcess.Dispose();$script:dbProcess=$null
+ Start-CheckpointDb
+ $again=Db-Call @{op='audit_begin433';context='test-scope'}
+ $state=Get-AuditWork 'interval' 'unit-one' 'session-one'
+ if ($script:dbProcess.Run -ne $savedRun -or $again.generation -ne $st.generation -or $again.kept -ne 1 -or $state.Cursor -ne 1 -or $state.Done -or $state.Totals.AlreadyPresent -ne 1) { throw 'Partial processing receipt was not restored.' }
+ $state.Totals.Raw++
+ $refused=$false
+ try { Write-AuditWork $state @($b) @{} 2 $true 999 } catch { $refused=$_.Exception.Message -like '*row count mismatch*' }
+ $state=Get-AuditWork 'interval' 'unit-one' 'session-one'
+ if (-not $refused -or $state.Cursor -ne 1 -or (Db-Call @{op='audit_count'}).count -ne 1) { throw 'Atomic audit receipt rollback failed.' }
+ $state.Totals.Raw++
+ Write-AuditWork $state @($b) @{} 2 $true 3
+ $state=Get-AuditWork 'interval' 'unit-one' 'session-one'
+ if (-not $state.Done -or $state.Totals.Kept -ne 2 -or $state.Totals.Raw -ne 3) { throw 'Completed interval count restoration failed.' }
+ $null=Db-Call @{op='audit_tail433';kept=2}
+ $recovered=Get-AuditWork 'recovery' 'partial' 'partial'
+ $recovered.Totals.Raw=1
+ Write-AuditWork $recovered @($a) @{} 1 $true
+ if ($recovered.Totals.Kept -or $recovered.Totals.AlreadyPresent -ne 1) { throw 'Recovered event double counted.' }
+ $stage=Join-Path $script:scanDir 'audit.test.partial.csv'
+ $csv=Join-Path $script:scanDir 'audit.test.csv'
+ $hash=Export-AuditFromDb $stage $csv 2 $st.generation
+ if ((Export-AuditFromDb $stage $csv 2 $st.generation) -cne $hash -or @(Import-Csv -LiteralPath $csv -Encoding UTF8).Count -ne 2) { throw 'Database CSV verification failed.' }
+ $null=Db-Call @{op='refresh_audit'}
+ if ($null -ne (Db-Scalar 'SELECT 1 FROM audit_work433 WHERE run_id=?' @($savedRun))) { throw 'Refresh did not invalidate processing receipts.' }
+ Write-Host 'PASS: Phase 2 cursor, partial page rollback, interval totals, recovery, CSV reuse and refresh.' -ForegroundColor Green
 }
 
 function Test-NativeStorage {
@@ -1477,6 +1699,7 @@ function Test-NativeStorage {
   $null=Db-Call @{op='bind';tenant='test-tenant';account='test@example.invalid'}
   $history=Db-Call @{op='history_page';after=0;limit=100;start='2024-01-01';end='2026-01-01'}
   if($history.rows.Count -ne 1){throw 'Local historical reuse failed'}
+  Test-AuditResume433
   $passed=$true
   Write-Host 'PASS: native SQLite roundtrip, journal, rollback, deduplication, inventory, delta, event matching, resume, tenant isolation and historical reuse.' -ForegroundColor Green
  } finally {
@@ -1538,7 +1761,7 @@ if ($Online) {
   $signature = [string]$run.Signature
   $ReferenceEndUtc = $run.EndUtc
   Write-Host "RESUME: $script:scanDir; fixed reference $ReferenceEndUtc" -ForegroundColor Cyan
-  Scan-Note 'RESUME (replay committed pages and completed intervals)'
+  Scan-Note 'RESUME (reuse processed intervals and continue unfinished work)'
  } else {
   if (-not $ReferenceEndUtc) { $ReferenceEndUtc = [datetime]::UtcNow.ToString('o') }
   if ($null -eq (UtcDate $ReferenceEndUtc)) { throw 'Invalid ReferenceEndUtc' }
@@ -1797,7 +2020,7 @@ function LoadCsvFiles([string]$basePath, [string]$pattern, [string]$description)
  return ,$result
 }
 
-Write-Host '===== SharePoint Multi-Site Inactivity Audit v4.3.2 (SQLite + Isolated Authentication) ====='
+Write-Host '===== SharePoint Multi-Site Inactivity Audit v4.3.3 (SQLite + resumable processing + isolated authentication) ====='
 Write-Host "BasePath: $BasePath"
 Write-Host "AuditDays: $AuditDays"
 if ($CreatedRange -ne '') { Write-Host "CreatedRange: $CreatedRange" }
@@ -2393,21 +2616,43 @@ if ($Online) {
   Write-Host '  HighCompleteness requested for fresh audit queries only (preview; may be slower).'
  }
  $audStage = Join-Path $BasePath '_audit.partial.csv'
- Init-StagedCsv $audStage @('RecordId','CreationDate','Operation','UserId','AuditData')
  $siteUrlToGuid = @{}
  $auditWindowStats = New-Object 'System.Collections.Generic.List[object]'
- $globalAuditRaw = 0
- $globalAuditAccepted = 0
- $null = Db-Call @{op='audit_reset'}
+ $globalAuditRaw = [long]0
+ $globalAuditAccepted = [long]0
  $localHistoryRows = [long]0
  $committedAuditSessions = @{}
- $recoveredAuditRows = 0
+ $recoveredAuditRows = [long]0
  $chunkDays = 7
- $currentChunkStart = $auditStartDate
- $chunkNumber = 0
- $totalChunks = [math]::Ceiling(($auditEndDate - $auditStartDate).TotalDays / $chunkDays)
+ $mapSignature=@(foreach ($g in @($auditSiteGuidToUrl.Keys | Sort-Object)) { $g+'='+$auditSiteGuidToUrl[$g] })
+ $auditContext=CacheKey ('phase2-433|'+$signature+'|'+$auditStartDate.ToString('o')+'|'+$auditEndDate.ToString('o')+'|'+($mapSignature -join '|'))
+ $processing=Db-Call @{op='audit_begin433';context=$auditContext}
+ $auditGeneration=$processing.generation
+ if ($processing.legacy) {
+  Write-Host '  UPGRADE: Building the v4.3.3 index once from saved audit pages. Each processed page is committed separately.' -ForegroundColor Cyan
+  Scan-Note 'AUDIT UPGRADE local page indexing started'
+ }
+ if ($RecheckEmptyAuditIntervals -and -not $RefreshAudit -and -not $processing.rechecking) {
+  # Freeze the set once so an interrupted -RecheckEmptyAuditIntervals run
+  # does not keep querying the same confirmed-empty intervals on every restart.
+  $emptyUnits=@(foreach ($m in (Db-Q "SELECT key FROM checkpoints WHERE run_id=? AND key GLOB 'audit_*/Complete.xml'" @($script:dbProcess.Run))) {
+   if ($m.key -match '^audit_([0-9a-f]{64})/Complete\.xml$') {
+    $candidateUnit=$Matches[1]
+    $candidateMeta=Read-Checkpoint (Join-Path $script:scanDir $m.key)
+    if ([long]$candidateMeta.Raw -eq 0) { $candidateUnit }
+   }
+  })
+  $recheckState=Db-Call @{op='audit_recheck433';units=$emptyUnits}
+  $auditGeneration=$recheckState.generation
+  Write-Host "  Fresh rechecks queued for $($emptyUnits.Count) previously empty intervals."
+ }
+ $recheckSet=@{}
+ foreach ($m in (Db-Q 'SELECT unit FROM audit_recheck433 WHERE run_id=?' @($script:dbProcess.Run))) { $recheckSet[$m.unit]=$true }
+ foreach ($pair in (Db-Q 'SELECT site_url,site_guid FROM audit_sites433 WHERE run_id=?' @($script:dbProcess.Run))) { $siteUrlToGuid[$pair.site_url]=$pair.site_guid }
 
- function Replay-AuditPage([object]$rawRecords,[hashtable]$counts,[switch]$Recovery) {
+ function Import-AuditPage([object]$rawRecords,[hashtable]$work,[long]$pageIndex,[long]$pageCount,[long]$expectedRaw) {
+  $counts=$work.Totals
+  $newSites=@{}
   $keptRows = New-Object 'System.Collections.Generic.List[object]'
   foreach ($record in $rawRecords) {
    if ($null -eq $record) { continue }
@@ -2418,7 +2663,7 @@ if ($Online) {
    $scope = Resolve-AuditSiteScope (JsonProp $parsed 'SiteUrl') (JsonProp $parsed 'ObjectId') (JsonProp $parsed 'Site') $auditSiteGuidToUrl $hasSelectedSites
    $eventSiteKey = $scope.SiteUrl
    $siteGuidValue = $scope.SiteGuid
-   if ($siteGuidValue -and $eventSiteKey -and -not $siteUrlToGuid.ContainsKey($eventSiteKey)) { $siteUrlToGuid[$eventSiteKey] = $siteGuidValue }
+   if ($siteGuidValue -and $eventSiteKey -and -not $siteUrlToGuid.ContainsKey($eventSiteKey)) { $siteUrlToGuid[$eventSiteKey] = $siteGuidValue; $newSites[$eventSiteKey]=$siteGuidValue }
    if ($scope.Status -eq 'MISSING_SITE') { $counts.MissingSite++; continue }
    if ($scope.Status -eq 'OTHER_SITE') { $counts.OtherSites++; continue }
    if ($scope.GuidRecovered) { $counts.GuidRecovered++ }
@@ -2440,13 +2685,7 @@ if ($Online) {
    }
    $keptRows.Add(@{row=$rowData;site_url=$eventSiteKey;site_guid=$siteGuidValue;utc=$(if ($null -ne $recordDate) {$recordDate.UtcDateTime.ToString('yyyy-MM-ddTHH:mm:ss.fffffffZ')} else {''})})
   }
-  if ($keptRows.Count -gt 0) {
-   $accepted = Db-Call @{op='audit_add';rows=@($keptRows.ToArray())}
-   $acceptedRows = @($accepted.rows | ForEach-Object { $_ })
-   $counts.Kept += $acceptedRows.Count
-   $counts.AlreadyPresent += ($keptRows.Count - $acceptedRows.Count)
-   Append-StagedCsv $acceptedRows $audStage
-  }
+  Write-AuditWork $work ($keptRows.ToArray()) $newSites $pageIndex ($pageIndex -eq $pageCount) $expectedRaw
  }
 
  function Get-AuditRetryInfo([object]$errorRecord) {
@@ -2473,6 +2712,83 @@ if ($Online) {
   if ($status -in @(400,401,403,404) -or $message -match '(?i)access denied|unauthorized|forbidden|insufficient privileges|invalid parameter') { $transient = $false }
   return [pscustomobject]@{Transient=$transient;Status=$status;RetryAfter=$retryAfter;Message=$message}
  }
+ function Add-AuditResult([datetime]$from,[datetime]$to,[object]$meta,[hashtable]$work,[string]$source,[bool]$restored) {
+  $n=$work.Totals
+  if (-not $work.Done -or $work.Cursor -ne [long]$meta.Pages -or $n.Raw -ne [long]$meta.Raw) {
+   throw "Audit receipt mismatch for $from .. $to."
+  }
+  $high=Field $meta 'HighCompleteness'
+  if ($null -eq $high) { $high='UNKNOWN' }
+  $committedAuditSessions['audit_'+$work.Unit+'/'+$meta.SessionId]=$true
+  $script:globalAuditRaw+=$n.Raw
+  $script:globalAuditAccepted+=$n.Kept
+  $auditWindowStats.Add([pscustomobject]@{
+   StartUtc=$from.ToString('o');EndUtc=$to.ToString('o');Raw=$n.Raw;Kept=$n.Kept
+   MatchedBeforeDedup=($n.Kept+$n.AlreadyPresent);GuidRecovered=$n.GuidRecovered;OtherSites=$n.OtherSites
+   MissingSite=$n.MissingSite;BadJson=$n.BadJson;Duplicates=$n.AlreadyPresent;Pages=$meta.Pages
+   Complete='YES';Source=$source;HighCompleteness=[string]$high
+   ResultStatus=if ($n.Raw -eq 0) {'ZERO_RAW_UNVERIFIED'} elseif ($n.Kept -eq 0) {'NO_NEW_SELECTED_EVENTS'} else {'EVENTS_RETAINED'}
+   Processing=if ($restored) {'RESTORED'} else {'PROCESSED'}
+  })
+  $progress433.Completed++
+  if (-not $restored) {
+   $remaining=$progress433.Total-$progress433.Completed
+   $status="$($progress433.Completed)/$($progress433.Total) complete, $remaining remaining"
+   Write-Host "  [$status] $($from.ToString('yyyy-MM-dd HH:mm')) .. $($to.ToString('yyyy-MM-dd HH:mm')) | $source | high completeness: $high"
+   Write-Host "    $($n.Raw) raw -> $($n.Kept) kept (other sites: $($n.OtherSites), missing SiteUrl: $($n.MissingSite), bad JSON: $($n.BadJson), duplicate: $($n.AlreadyPresent), GUID-recovered: $($n.GuidRecovered))"
+   Scan-Note "AUDIT PROCESSED $($from.ToString('o')) .. $($to.ToString('o')) $status raw=$($n.Raw) kept=$($n.Kept)"
+   Write-Progress -Activity 'Exporting audit logs' -Status $status -PercentComplete ([math]::Floor(100.0*$progress433.Completed/$progress433.Total)) -Id 1
+  }
+ }
+ function Get-IntervalReceipt([string]$unit,[object]$meta) {
+  if ([long]$meta.Pages -lt 1 -or [long]$meta.Raw -lt 0 -or [long]$meta.Raw -ge 50000 -or [string]$meta.SessionId -notmatch '^SPAudit_[a-zA-Z0-9_-]+$') {
+   throw "Invalid audit completion metadata for $unit."
+  }
+  # Verify the exact raw page count through the SQLite key index, without
+  # decompressing any completed pages. A damaged checkpoint must not look complete.
+  $prefix='audit_'+$unit+'/'+$meta.SessionId+'/Page_'
+  $storedPages=Db-Scalar 'SELECT COUNT(*) FROM checkpoints WHERE run_id=? AND key>=? AND key<?' @($script:dbProcess.Run,$prefix,($prefix+'~'))
+  if ([long]$storedPages -ne [long]$meta.Pages) { throw "Missing or unexpected saved audit pages for $unit. Preserve the checkpoint database." }
+  $identity=([string]$meta.SessionId)+'|'+$meta.Pages+'|'+$meta.Raw
+  $work=Get-AuditWork 'interval' $unit $identity
+  if ($work.Cursor -gt $meta.Pages -or $work.Done -ne ($work.Cursor -eq $meta.Pages)) { throw "Invalid saved page cursor for $unit." }
+  return $work
+ }
+ function Add-AuditPlan([datetime]$from,[datetime]$to,[int]$depth) {
+  if ($depth -gt 20 -or $from -ge $to) { throw 'Invalid stored audit partition.' }
+  $unit=CacheKey ($from.ToString('o')+'|'+$to.ToString('o'))
+  $dir=Join-Path $script:scanDir ('audit_'+$unit)
+  $split=Join-Path $dir 'Split.xml'
+  $complete=Join-Path $dir 'Complete.xml'
+  if (Test-Checkpoint $split) {
+   $mid=[datetime](Read-Checkpoint $split)
+   if ($mid -le $from -or $mid -ge $to) { throw 'Saved audit split is outside its parent interval.' }
+   Add-AuditPlan $from $mid ($depth+1)
+   Add-AuditPlan $mid $to ($depth+1)
+   $splitTasks.Add(@{Key='audit:'+$unit;Label=($from.ToString('o')+' .. '+$to.ToString('o'))})
+   return
+  }
+  $progress433.Total++
+  if (Test-Checkpoint $complete) {
+   $meta=Read-Checkpoint $complete
+   $work=Get-IntervalReceipt $unit $meta
+   if ($work.Done) {
+    Add-AuditResult $from $to $meta $work 'CHECKPOINT' $true
+    return
+   }
+   $progress433.Local++
+   $progress433.PartialKept+=$work.Totals.Kept
+  } else {
+   $label=$from.ToString('o')+' .. '+$to.ToString('o')
+   $queueKey='audit:'+$unit
+   $priorState=Db-Scalar 'SELECT state FROM request_queue WHERE run_id=? AND task_key=?' @($script:dbProcess.Run,$queueKey)
+   if ($priorState -ne 'PENDING' -and $priorState -ne 'RETRY_PENDING') {
+    Set-ScanTask $queueKey 'AUDIT_INTERVAL' $label 'PENDING'
+    Scan-Note "AUDIT PLANNED $label"
+   }
+  }
+  $pending433.Add([pscustomobject]@{Start=$from;End=$to;Depth=$depth})
+ }
  function Read-AuditInterval([datetime]$intervalStart, [datetime]$intervalEnd, [int]$depth) {
   $intervalKey = CacheKey ($intervalStart.ToString('o') + '|' + $intervalEnd.ToString('o'))
   $intervalDir = Join-Path $script:scanDir ('audit_' + $intervalKey)
@@ -2480,38 +2796,18 @@ if ($Online) {
   $splitPath = Join-Path $intervalDir 'Split.xml'
   $intervalTaskKey = 'audit:' + $intervalKey
   $intervalLabel = $intervalStart.ToString('o') + ' .. ' + $intervalEnd.ToString('o')
-  if (Test-Checkpoint $splitPath) {
-   $midpoint = [datetime](Read-Checkpoint $splitPath)
-   Read-AuditInterval $intervalStart $midpoint ($depth+1)
-   Read-AuditInterval $midpoint $intervalEnd ($depth+1)
-   Set-ScanTask $intervalTaskKey 'AUDIT_INTERVAL' $intervalLabel 'COMPLETED_SPLIT'
-   return
-  }
-  $sessionId = 'SPAudit_' + [guid]::NewGuid().ToString('N')
-  $pageNum = 0
-  $rawCount = 0
-  $auditResultSource = 'FRESH_QUERY'
+  $auditResultSource = if ($recheckSet.ContainsKey($intervalKey)) { 'RECHECKED_EMPTY' } else { 'FRESH_QUERY' }
   $auditUsedHighCompleteness = 'UNKNOWN'
-  if (Test-Checkpoint $donePath) {
-   $cached = Read-Checkpoint $donePath
-   if ($RecheckEmptyAuditIntervals -and -not $RefreshAudit -and [long]$cached.Raw -eq 0) {
-    $null = Db-Call @{op='invalidate';keys=@((Checkpoint-Key $donePath))}
-    $auditResultSource = 'RECHECKED_EMPTY'
-    Write-Host "  Requery cached zero-raw interval: $intervalLabel" -ForegroundColor Cyan
-    Scan-Note "AUDIT RECHECK EMPTY $intervalLabel"
-   }
-  }
+  $todo=$progress433.Total-$progress433.Completed
+  Write-Progress -Activity 'Exporting audit logs' -Status "$($progress433.Completed)/$($progress433.Total) complete, $todo remaining | $intervalLabel" -PercentComplete ([math]::Floor(100.0*$progress433.Completed/$progress433.Total)) -Id 1
   if (Test-Checkpoint $donePath) {
    $auditResultSource = 'CHECKPOINT'
    $committedInterval = Read-Checkpoint $donePath
-   $savedHigh = Field $committedInterval 'HighCompleteness'
-   if ($null -ne $savedHigh) { $auditUsedHighCompleteness = [string]$savedHigh }
-   if ([long]$committedInterval.Raw -eq 0) { Write-Warning "  Cached empty audit interval: $intervalLabel (not a fresh query)." }
    $pageNum = [int]$committedInterval.Pages
-   $rawCount = [int]$committedInterval.Raw
+   $rawCount = [long]$committedInterval.Raw
    $sessionId = Str $committedInterval.SessionId
-   Write-Host "  Audit checkpoint hit: $intervalStart .. $intervalEnd ($pageNum pages)"
   } else {
+   Write-Host "  PURVIEW REQUEST: $intervalLabel ($todo intervals remaining)"
    # A failed EXO request may have advanced its server-side cursor. Never retry
    # that page in the same session; restart only the incomplete interval.
    $sessionAttempt = 0
@@ -2580,60 +2876,85 @@ if ($Online) {
    Write-Warning "  Audit limit reached ($rawCount) for $intervalStart .. $intervalEnd, subdividing interval."
    $midpoint = $intervalStart.AddTicks([long]($span.Ticks / 2))
    Save-Checkpoint $midpoint $splitPath @{key=$intervalTaskKey;kind='AUDIT_INTERVAL';label=$intervalLabel;state='SPLIT'}
+   $progress433.Total++
    Scan-Note "AUDIT SPLIT $intervalStart .. $intervalEnd"
    Read-AuditInterval $intervalStart $midpoint ($depth+1)
    Read-AuditInterval $midpoint $intervalEnd ($depth+1)
    Set-ScanTask $intervalTaskKey 'AUDIT_INTERVAL' $intervalLabel 'COMPLETED_SPLIT'
    return
   }
-  $counts = @{Raw=0;Kept=0;OtherSites=0;MissingSite=0;BadJson=0;AlreadyPresent=0;GuidRecovered=0}
-  for ($pn=1; $pn -le $pageNum; $pn++) {
-   $rawEnvelope = Read-Checkpoint (Join-Path $attemptDir ('Page_{0:D6}.xml' -f $pn))
-   Replay-AuditPage $rawEnvelope.Records $counts
+  # The raw completion marker is written before normalization. If interrupted
+  # here, resume exactly at the first page without a processing receipt.
+  $meta=Read-Checkpoint $donePath
+  $work=Get-IntervalReceipt $intervalKey $meta
+  if ($work.Done) {
+   Add-AuditResult $intervalStart $intervalEnd $meta $work 'CHECKPOINT' $true
+   return
   }
-  if ($counts.Raw -ne ($counts.Kept + $counts.OtherSites + $counts.MissingSite + $counts.BadJson + $counts.AlreadyPresent)) { throw 'Audit page reconciliation failed.' }
-  if ($rawCount -ne $counts.Raw) { throw "Audit checkpoint row count mismatch: $intervalStart .. $intervalEnd" }
-  $committedAuditSessions[(Checkpoint-Key $attemptDir)] = $true
-  $keepCount = $counts.Kept; $otherSites = $counts.OtherSites; $noSite = $counts.MissingSite; $badJson = $counts.BadJson
-  $script:globalAuditRaw += $rawCount
-  $script:globalAuditAccepted += $keepCount
-  $auditWindowStats.Add([pscustomobject]@{
-   StartUtc=$intervalStart.ToString('o');EndUtc=$intervalEnd.ToString('o');Raw=$rawCount;
-   Kept=$keepCount;MatchedBeforeDedup=($keepCount+$counts.AlreadyPresent);GuidRecovered=$counts.GuidRecovered;OtherSites=$otherSites;MissingSite=$noSite;BadJson=$badJson;Duplicates=$counts.AlreadyPresent;Pages=$pageNum;
-   Complete='YES';Source=$auditResultSource;HighCompleteness=$auditUsedHighCompleteness;ResultStatus=if ($rawCount -eq 0) {'ZERO_RAW_UNVERIFIED'} elseif ($keepCount -eq 0) {'NO_NEW_SELECTED_EVENTS'} else {'EVENTS_RETAINED'}
-  })
-  Write-Host "  Audit source: $auditResultSource; high completeness: $auditUsedHighCompleteness"
-  Write-Host "  $($intervalStart.ToString('yyyy-MM-dd HH:mm')) .. $($intervalEnd.ToString('yyyy-MM-dd HH:mm')) : $rawCount raw -> $keepCount kept (other sites: $otherSites, missing SiteUrl: $noSite, bad JSON: $badJson, duplicate: $($counts.AlreadyPresent), GUID-recovered: $($counts.GuidRecovered))"
+  $firstPage=$work.Cursor+1
+  if ($auditResultSource -eq 'CHECKPOINT') {
+   Write-Host "  LOCAL INDEX: $intervalLabel | saved page $firstPage of $pageNum | no new Purview request"
+  }
+  for ($pn=$firstPage; $pn -le $pageNum; $pn++) {
+   $rawEnvelope=Read-Checkpoint (Join-Path $attemptDir ('Page_{0:D6}.xml' -f $pn))
+   Import-AuditPage $rawEnvelope.Records $work $pn $pageNum $rawCount
+   $rawEnvelope=$null
+   if ($pn -lt $pageNum -and ($pn -eq $firstPage -or $pn % 5 -eq 0)) {
+    Write-Host "    Local pages processed: $pn/$pageNum"
+    Scan-Note "AUDIT LOCAL $intervalLabel page=$pn/$pageNum raw=$($work.Totals.Raw) kept=$($work.Totals.Kept)"
+   }
+  }
+  Add-AuditResult $intervalStart $intervalEnd $meta $work $auditResultSource $false
  }
 
- $planStart = $auditStartDate
- $auditPlan = New-Object 'System.Collections.Generic.List[object]'
+ # Descend saved split boundaries using small metadata only. Only unfinished
+ # leaves enter the execution queue, even when there are holes in the plan.
+ $progress433=@{Total=0;Completed=0;Local=0;PartialKept=[long]0}
+ $pending433=New-Object 'System.Collections.Generic.List[object]'
+ $splitTasks=New-Object 'System.Collections.Generic.List[object]'
+ $planStart=$auditStartDate
+ $roots=New-Object 'System.Collections.Generic.List[object]'
  while ($planStart -lt $auditEndDate) {
-  $planEnd = $planStart.AddDays($chunkDays)
-  if ($planEnd -gt $auditEndDate) { $planEnd = $auditEndDate }
-  $auditPlan.Add([pscustomobject]@{Start=$planStart;End=$planEnd})
-  $planKey = CacheKey ($planStart.ToString('o') + '|' + $planEnd.ToString('o'))
-  $planDir = Join-Path $script:scanDir ('audit_' + $planKey)
-  if (-not (Test-Checkpoint (Join-Path $planDir 'Complete.xml')) -and -not (Test-Checkpoint (Join-Path $planDir 'Split.xml'))) {
-   Set-ScanTask ('audit:' + $planKey) 'AUDIT_INTERVAL' ($planStart.ToString('o') + ' .. ' + $planEnd.ToString('o')) 'PENDING'
-   Scan-Note "AUDIT PLANNED $planStart .. $planEnd"
+  $planEnd=$planStart.AddDays($chunkDays)
+  if ($planEnd -gt $auditEndDate) { $planEnd=$auditEndDate }
+  $roots.Add([pscustomobject]@{Start=$planStart;End=$planEnd})
+  $planStart=$planEnd
+ }
+ if ($RefreshAudit) { $roots.Reverse(); Write-Host '  Audit refresh order: newest chunk first.' }
+ foreach ($rootPart in $roots) { Add-AuditPlan $rootPart.Start $rootPart.End 0 }
+ $nPending=$pending433.Count
+ $nRemote=$nPending-$progress433.Local
+ $acquired=$progress433.Total-$nRemote
+ $acquiredLabel="AUDIT DOWNLOADS: $acquired/$($progress433.Total) intervals saved, $nRemote still need Purview."
+ Write-Host "  $acquiredLabel" -ForegroundColor Cyan
+ Scan-Note $acquiredLabel
+ $alreadyKept=$globalAuditAccepted+$progress433.PartialKept
+ $pendingLabel="AUDIT PROGRESS: $($progress433.Completed)/$($progress433.Total) intervals complete, $nPending remaining ($($progress433.Local) local, $nRemote Purview). $globalAuditRaw raw in completed intervals, $alreadyKept primary events saved."
+ Write-Host "  $pendingLabel" -ForegroundColor Cyan
+ Scan-Note $pendingLabel
+ if ($nPending -gt 0) {
+  $nextLabel="AUDIT NEXT: $($pending433[0].Start.ToString('o')) .. $($pending433[0].End.ToString('o'))"
+  Write-Host "  $nextLabel" -ForegroundColor Cyan
+  Scan-Note $nextLabel
+ }
+ foreach ($piece in $pending433) { Read-AuditInterval $piece.Start $piece.End $piece.Depth }
+ if ($progress433.Completed -ne $progress433.Total -or $auditWindowStats.Count -ne $progress433.Total) { throw 'Audit processing stopped with incomplete intervals.' }
+ foreach ($splitTask in $splitTasks) {
+  if ((Db-Scalar 'SELECT state FROM request_queue WHERE run_id=? AND task_key=?' @($script:dbProcess.Run,$splitTask.Key)) -ne 'COMPLETED_SPLIT') {
+   Set-ScanTask $splitTask.Key 'AUDIT_INTERVAL' $splitTask.Label 'COMPLETED_SPLIT'
   }
-  $planStart = $planEnd
  }
- # During a diagnostic refresh query the newest interval first. Use exactly the
- # original partition boundaries so checkpoint keys and split trees remain stable.
- if ($RefreshAudit) { Write-Host '  Audit refresh order: newest interval first (original UTC boundaries preserved).' }
- for ($planIndex=0; $planIndex -lt $auditPlan.Count; $planIndex++) {
-  $orderedIndex = if ($RefreshAudit) { $auditPlan.Count-1-$planIndex } else { $planIndex }
-  $currentChunkStart = $auditPlan[$orderedIndex].Start
-  $currentChunkEnd = $auditPlan[$orderedIndex].End
-  $chunkNumber++
-  Write-Progress -Activity 'Exporting audit logs' -Status "Chunk $chunkNumber/$totalChunks" -PercentComplete ([math]::Floor(100*$chunkNumber/[math]::Max(1,$totalChunks))) -Id 1
-  Read-AuditInterval $currentChunkStart $currentChunkEnd 0
-  Scan-Note "AUDIT DONE $currentChunkStart .. $currentChunkEnd"
+ # Check exact coverage (including recursively split intervals) before exporting.
+ $boundary=$auditStartDate
+ foreach ($piece in @($auditWindowStats | Sort-Object StartUtc)) {
+  $nextBoundary=(UtcDate $piece.EndUtc).UtcDateTime
+  if ((UtcDate $piece.StartUtc).UtcDateTime -ne $boundary -or $nextBoundary -le $boundary) { throw 'Gap or overlap in saved audit intervals.' }
+  $boundary=$nextBoundary
  }
+ if ($boundary -ne $auditEndDate) { throw 'Audit intervals do not reach the fixed query end.' }
+ $null=Db-Call @{op='audit_tail433';kept=$globalAuditAccepted}
  $auditWindowStats | Sort-Object StartUtc | Export-Csv -LiteralPath (Join-Path $BasePath 'AuditCoverage_AutoExport.csv') -NoTypeInformation -Encoding UTF8
- Write-Host "  Audit raw=$globalAuditRaw, accepted=$globalAuditAccepted, ignored=$($globalAuditRaw-$globalAuditAccepted)"
+ Write-Host "  AUDIT PROCESSING COMPLETE: $($progress433.Completed)/$($progress433.Total) intervals. Raw=$globalAuditRaw, accepted=$globalAuditAccepted, ignored=$($globalAuditRaw-$globalAuditAccepted)"
  $recentIntervals = @($auditWindowStats | Where-Object { (UtcDate $_.EndUtc) -gt ([datetimeoffset]$auditEndDate).AddDays(-30) })
  $liveRaw = [long]0; $checkpointRaw = [long]0; $guidRecoveredRaw = [long]0
  foreach ($interval in $auditWindowStats) {
@@ -2652,22 +2973,35 @@ if ($Online) {
   Write-Warning 'No raw audit records in intervals overlapping the last 30 days of this scan. Verify recent audit retrieval independently.'
  }
 
- # Completed sessions determine coverage. Saved abandoned/saturated sessions may
- # still contain valid additional events (for example records that aged out while
- # the scan was interrupted). Recover the union by stable audit ID, not by adding totals.
- $recoveryCounts = @{Raw=0;Kept=0;OtherSites=0;MissingSite=0;BadJson=0;AlreadyPresent=0;GuidRecovered=0}
- $recoveryPages = 0
- $auditCheckpointKeys = Db-Call @{op='list';prefix='audit_'}
- foreach ($savedKey in $auditCheckpointKeys.keys) {
-  if ([string]$savedKey -notmatch '^audit_[^/]+/SPAudit_[^/]+/Page_[0-9]+\.xml$') { continue }
-  $savedPath = Join-Path $script:scanDir ([string]$savedKey)
-  $sessionPath = Split-Path -Parent $savedPath
-  # Normalize path separators before comparing with the original session keys.
-  if ($committedAuditSessions.ContainsKey((Checkpoint-Key $sessionPath))) { continue }
-  $rawEnvelope = Read-Checkpoint $savedPath
-  Replay-AuditPage $rawEnvelope.Records $recoveryCounts -Recovery
-  $recoveryPages++
+ # Partial session pages are positive evidence, never proof of coverage. Every
+ # such page also gets a receipt, so later runs only inspect its short key.
+ $recoveryCounts=New-AuditTotals
+ $recoveryPages=0
+ $restoredRecoveryPages=0
+ $recoveryMarker=Join-Path $script:scanDir 'AuditRecovery_v433.xml'
+ $savedRecovery=$null
+ if (Test-Checkpoint $recoveryMarker) { $savedRecovery=Read-Checkpoint $recoveryMarker }
+ if ($null -ne $savedRecovery -and $savedRecovery.Generation -ceq $auditGeneration) {
+  $recoveryCounts=$savedRecovery.Totals
+  $recoveryPages=[long]$savedRecovery.Pages
+  $restoredRecoveryPages=$recoveryPages
+ } else {
+  $auditCheckpointKeys = Db-Call @{op='list';prefix='audit_'}
+  foreach ($savedKey in $auditCheckpointKeys.keys) {
+   if ([string]$savedKey -notmatch '^(audit_[^/]+/SPAudit_[^/]+)/Page_[0-9]+\.xml$') { continue }
+   if ($committedAuditSessions.ContainsKey($Matches[1])) { continue }
+   $work=Get-AuditWork 'recovery' $savedKey $savedKey
+   if (-not $work.Done) {
+    $rawEnvelope=Read-Checkpoint (Join-Path $script:scanDir $savedKey)
+    Import-AuditPage $rawEnvelope.Records $work 1 1 -1
+    $rawEnvelope=$null
+   } else { $restoredRecoveryPages++ }
+   foreach ($name in @($recoveryCounts.Keys)) { $recoveryCounts[$name]+=$work.Totals[$name] }
+   $recoveryPages++
+  }
+  Save-Checkpoint ([pscustomobject]@{Generation=$auditGeneration;Totals=$recoveryCounts;Pages=$recoveryPages}) $recoveryMarker
  }
+ Write-Host "  Recovery receipts reused: $restoredRecoveryPages/$recoveryPages"
  if ($recoveryCounts.Raw -ne ($recoveryCounts.Kept + $recoveryCounts.OtherSites + $recoveryCounts.MissingSite + $recoveryCounts.BadJson + $recoveryCounts.AlreadyPresent)) { throw 'Recovered audit page reconciliation failed.' }
  $recoveredAuditRows = $recoveryCounts.Kept
  $globalAuditAccepted += $recoveredAuditRows
@@ -2678,26 +3012,28 @@ if ($Online) {
  # Reuse positive historical evidence from previous scans of this authenticated tenant.
  # No claim of historical completeness is derived from the local database.
  $localStart = if ($effectiveClassificationStart -lt $effectiveHistoryStart) { $effectiveClassificationStart } else { $effectiveHistoryStart }
- $historyCursor = [long]0
- while ($true) {
-  $historyPage = Db-Call @{op='history_page';after=$historyCursor;limit=500;start=$localStart.ToString('yyyy-MM-ddTHH:mm:ss.fffffffZ');end=$auditEndDate.ToString('yyyy-MM-ddTHH:mm:ss.fffffffZ')}
-  $priorRows = @($historyPage.rows | ForEach-Object { $_ })
-  if ($priorRows.Count -eq 0) { break }
-  $historyCursor = [long]$historyPage.after
-  $selectedPrior = @(foreach ($h in $priorRows) {
-   $priorScope = Resolve-AuditSiteScope $h.site_url '' $h.site_guid $auditSiteGuidToUrl $hasSelectedSites
+ $historyWork=Get-AuditWork 'history' 'prior' $auditGeneration
+ while (-not $historyWork.Done) {
+  $historyPage=Db-Call @{op='history_page';after=$historyWork.Cursor;limit=500;start=$localStart.ToString('yyyy-MM-ddTHH:mm:ss.fffffffZ');end=$auditEndDate.ToString('yyyy-MM-ddTHH:mm:ss.fffffffZ')}
+  if ($historyPage.rows.Count -eq 0) {
+   Write-AuditWork $historyWork @() @{} $historyWork.Cursor $true
+   break
+  }
+  $historySites=@{}
+  $selectedPrior=@(foreach ($h in $historyPage.rows) {
+   $priorScope=Resolve-AuditSiteScope $h.site_url '' $h.site_guid $auditSiteGuidToUrl $hasSelectedSites
    if ($priorScope.Status -eq 'MATCHED') {
-    if ($priorScope.SiteGuid -and -not $siteUrlToGuid.ContainsKey($priorScope.SiteUrl)) { $siteUrlToGuid[$priorScope.SiteUrl] = $priorScope.SiteGuid }
+    if ($priorScope.SiteGuid -and -not $siteUrlToGuid.ContainsKey($priorScope.SiteUrl)) {
+     $siteUrlToGuid[$priorScope.SiteUrl]=$priorScope.SiteGuid
+     $historySites[$priorScope.SiteUrl]=$priorScope.SiteGuid
+    }
     [pscustomobject]@{row=$h.row;site_url=$priorScope.SiteUrl;site_guid=$priorScope.SiteGuid;utc=$h.utc}
    }
   })
-  if ($selectedPrior.Count -gt 0) {
-   $merged = Db-Call @{op='audit_add';rows=$selectedPrior}
-   $mergedRows = @($merged.rows | ForEach-Object { $_ })
-   Append-StagedCsv $mergedRows $audStage
-   $localHistoryRows += $mergedRows.Count
-  }
+  $historyWork.Totals.Raw+=$selectedPrior.Count
+  Write-AuditWork $historyWork $selectedPrior $historySites $historyPage.after $false
  }
+ $localHistoryRows=$historyWork.Totals.Kept
  $globalAuditAccepted += $localHistoryRows
  Write-Host "  Prior-scan local audit records merged: $localHistoryRows (deduplicated; same tenant)"
  Scan-Note "LOCAL HISTORY MERGED records=$localHistoryRows; extendedAnalysis=$([bool]$UseLocalAuditHistory)"
@@ -2705,7 +3041,7 @@ if ($Online) {
  $committedAuditSessions = $null
  Write-Progress -Activity 'Exporting audit logs' -Completed -Id 1
 
- Write-Host "  Total audit events exported: $($globalAuditAccepted)"
+ Write-Host "  Unique audit events ready for export: $($globalAuditAccepted)"
  if ($hasSelectedSites) {
   Write-Host "  (filtered inline to sites: $searchOnUrl)" -ForegroundColor Cyan
  }
@@ -2733,7 +3069,7 @@ if ($Online) {
  Write-Host '--- Saving exported data as CSVs ---'
 
  $audFile = Join-Path $BasePath 'Audit_AutoExport.csv'
- Publish-StagedCsv $audStage $audFile
+ $auditDigest=Export-AuditFromDb $audStage $audFile $globalAuditAccepted $auditGeneration
  Write-Host "  Inventory: $invFile ($($inventoryCounts.files) rows)"
  Write-Host "  Folder inventory: $foldersFile ($($inventoryCounts.folders) folders)"
  Write-Host "  Audit: $audFile ($globalAuditAccepted rows)"
@@ -2801,8 +3137,9 @@ try {
  if ($Online) {
   $audit = @()
   $auditInputCount = [long]((Db-Call @{op='audit_count'}).count)
-  $csvCount = (Import-Csv -LiteralPath (Join-Path $BasePath 'Audit_AutoExport.csv') -Encoding UTF8 | Measure-Object).Count
-  if ($csvCount -ne $auditInputCount) { throw 'Audit CSV and SQLite row counts differ.' }
+  # The CSV receipt already includes the verified Import-Csv row count. The
+  # digest catches external edits without parsing the whole exported CSV again.
+  if ((Get-FileHash -LiteralPath $audFile -Algorithm SHA256).Hash -cne $auditDigest) { throw 'Audit CSV changed after publication.' }
   Write-Host "  Audit records available in SQLite: $auditInputCount"
  } else { $audit = LoadCsvFiles $BasePath $AuditPattern 'Purview Audit'; $auditInputCount = $audit.Count }
 } catch {
@@ -3049,14 +3386,62 @@ $humanEventsById = @{}
 $humanEventsByUrl = @{}
 
 $audTotal = $auditInputCount
-if ($Online) { $null = Db-Call @{op='event_reset'} }
 $auditCursor = [long]0
 $audIdx = 0
 $seenAuditRecords = @{}
 $duplicateAuditRows = 0
 $unmappedAuditRows = 0
+if ($Online) {
+ # Keep the second Phase 2 (analysis) independent of download receipts.
+ # Reuse an index only for identical exported data, scope and analysis inputs.
+ $parseFile=Join-Path $script:scanDir 'AuditIndex_v433.xml'
+ $invDigest=(Get-FileHash -LiteralPath $invFile -Algorithm SHA256).Hash
+ $parseIdentity=CacheKey ('event-index-433|'+$auditGeneration+'|'+$signature+'|'+$invDigest+'|'+$auditDigest+'|'+$start.ToString('o')+'|'+$end.ToString('o'))
+ $parsedState=$null
+ if (Test-Checkpoint $parseFile) { $parsedState=Read-Checkpoint $parseFile }
+ if ($null -ne $parsedState -and $parsedState.Identity -ceq $parseIdentity) {
+  $auditCursor=[long]$parsedState.Cursor; $audIdx=[long]$parsedState.Processed
+  if ($audIdx -gt $audTotal -or $audIdx -ne [long](Db-Scalar 'SELECT COUNT(*) FROM run_audit WHERE run_id=? AND seq<=?' @($script:dbProcess.Run,$auditCursor))) {
+   throw 'Saved analysis cursor does not match the audit input.'
+  }
+  $indexed=[long](Db-Scalar 'SELECT COUNT(*) FROM parsed_events WHERE run_id=?' @($script:dbProcess.Run))
+  if ($indexed -ne [long]$parsedState.Indexed) { throw 'Saved event index count mismatch.' }
+  $badAudit=[long]$parsedState.Bad; $auditTotal=[long]$parsedState.Total
+  $eventsInWindow=[long]$parsedState.Window; $auditBeforeWindow=[long]$parsedState.Before
+  $unmappedAuditRows=[long]$parsedState.Unmapped
+  $minAudit=UtcDate $parsedState.MinUtc; $maxAudit=UtcDate $parsedState.MaxUtc
+  $operationStats=$parsedState.Operations
+  $allSiteIds=$parsedState.SiteIds; $allSiteUrls=$parsedState.SiteUrls
+  # Only counters and folder touches are read here. Full file events stay indexed on disk.
+  $auxCursor=[long]0
+  do {
+   $auxRows=Db-Q 'SELECT rowid AS seq,kind,item,payload FROM parse_aux433 WHERE run_id=? AND rowid>? ORDER BY rowid LIMIT 500' @($script:dbProcess.Run,$auxCursor)
+   foreach ($aux in $auxRows) {
+    $auxCursor=[long]$aux.seq
+    if ($aux.kind -eq 'actor') {
+     $act=Db-Parse $aux.payload
+     $sitesSeen=@{}
+     foreach ($id in $act.Sites) { $sitesSeen[$id]=$true }
+     $actorStats[$aux.item]=@{Type=$act.Type;Events=[long]$act.Events;Sites=$sitesSeen}
+    } elseif ($aux.kind -eq 'folders') {
+     foreach ($touch in @(Db-Parse $aux.payload)) {
+      if (-not $folderEventsBySite.ContainsKey($touch.Site)) { $folderEventsBySite[$touch.Site]=New-Object 'System.Collections.Generic.List[object]' }
+      $folderEventsBySite[$touch.Site].Add([pscustomobject]@{Url=$touch.Url;Event=[pscustomobject]@{Time=(UtcDate $touch.Utc)}})
+     }
+    }
+   }
+  } while ($auxRows.Length -gt 0)
+  Write-Host "  AUDIT INDEX: $audIdx/$audTotal rows complete, $($audTotal-$audIdx) remaining." -ForegroundColor Cyan
+  Scan-Note "AUDIT INDEX RESTORED $audIdx/$audTotal"
+ } else {
+  $null=Db-Call @{op='parse_reset433'}
+  $indexed=[long]0
+ }
+}
 while ($true) {
  if ($Online) {
+  $touchedActors=@{}
+  $newTouches=New-Object 'System.Collections.Generic.List[object]'
   $batchReply = Db-Call @{op='audit_page';after=$auditCursor;limit=500}
   $auditBatch = @($batchReply.rows | ForEach-Object { $_ })
   if ($auditBatch.Count -eq 0) { break }
@@ -3148,6 +3533,7 @@ while ($true) {
   else { $operationStats[$op].Unknown++ }
 
   if (-not $actorStats.ContainsKey($actor)) { $actorStats[$actor] = @{Type=$actorType;Events=0;Sites=@{}} }
+  if ($Online) { $touchedActors[$actor]=$true }
   $actorStats[$actor].Events++
   $actorStats[$actor].Sites[$matchedSite] = $true
  }
@@ -3169,14 +3555,34 @@ while ($true) {
     $folderEventsBySite[$matchedSite] = New-Object 'System.Collections.Generic.List[object]'
    }
    if ($obj) {
+    if ($Online) { $newTouches.Add([pscustomobject]@{Site=$matchedSite;Url=$obj;Utc=$time.ToString('o')}) }
     $folderEventsBySite[$matchedSite].Add([pscustomobject]@{Url=$obj;Event=$event})
    }
   }
  }
  }
  if (-not $Online) { break }
+ # Save exactly one batch of events and its counter snapshot in one transaction.
+ # Actor and folder deltas avoid copying the entire history into every snapshot.
+ $actorChanges=@{}
+ foreach ($a in $touchedActors.Keys) {
+  $itemStats=$actorStats[$a]
+  $actorChanges[$a]=@{Type=$itemStats.Type;Events=$itemStats.Events;Sites=@($itemStats.Sites.Keys)}
+ }
+ $indexed+=$script:eventBatch.Count
+ $state433=[pscustomobject]@{
+  Identity=$parseIdentity;Cursor=$auditCursor;Processed=$audIdx;Indexed=$indexed
+  Bad=$badAudit;Total=$auditTotal;Window=$eventsInWindow;Before=$auditBeforeWindow;Unmapped=$unmappedAuditRows
+  MinUtc=if ($minAudit) { $minAudit.ToString('o') } else { '' }
+  MaxUtc=if ($maxAudit) { $maxAudit.ToString('o') } else { '' }
+  Operations=$operationStats;SiteIds=$allSiteIds;SiteUrls=$allSiteUrls
+ }
+ $payload433=[System.Management.Automation.PSSerializer]::Serialize($state433,15)
+ $null=Db-Call @{op='parse_commit433';rows=$script:eventBatch.ToArray();actors=$actorChanges;folders=$newTouches.ToArray();cursor=$auditCursor;payload=$payload433}
+ $script:eventBatch.Clear()
+ if ($audIdx % 10000 -eq 0 -or $audIdx -eq $audTotal) { Scan-Note "AUDIT INDEX COMMITTED $audIdx/$audTotal" }
 }
-Flush-EventIndex
+if ($Online -and $indexed -ne [long](Db-Scalar 'SELECT COUNT(*) FROM parsed_events WHERE run_id=?' @($script:dbProcess.Run))) { throw 'Audit file event index failed reconciliation.' }
 if ($audIdx -ne $audTotal) { throw 'Parsed audit input count mismatch.' }
 Write-Progress -Activity 'Phase 2: Parsing audit events' -Completed -Id 5
 
@@ -3906,7 +4312,7 @@ $pipelineQA = @(
  [pscustomobject]@{Stage='Created date range exclusions';Count=$excludedByRange;Meaning='Intentional scope filter'},
  [pscustomobject]@{Stage='Files classified';Count=$totalFilesAnalyzed;Meaning='All included files'},
  [pscustomobject]@{Stage='Folder rows recursive including empty';Count=$folderRows.Count;Meaning='Explicit + inferred hierarchy'},
- [pscustomobject]@{Stage='Audit raw input rows';Count=$audTotal;Meaning='Unique online audit records after replay, recovery and local history merge; offline raw rows'},
+ [pscustomobject]@{Stage='Audit raw input rows';Count=$audTotal;Meaning='Unique online audit records after processing, recovery and local history merge; offline raw rows'},
  [pscustomobject]@{Stage='Recovered audit records';Count=$(if ($Online) {$recoveredAuditRows} else {0});Meaning='Additional records restored from incomplete or subdivided sessions'},
  [pscustomobject]@{Stage='Prior-scan local audit records';Count=$(if ($Online) {$localHistoryRows} else {0});Meaning='Additional unique positive evidence; does not prove complete coverage'},
  [pscustomobject]@{Stage='Audit parsed/matched site';Count=$auditTotal;Meaning='After parse and site mapping'},
